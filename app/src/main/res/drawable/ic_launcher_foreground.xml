@@ -1,0 +1,16 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Clean sparkline + power bolt monogram -->
+    <path
+        android:pathData="M24,64 L38,64 L46,40 L56,70 L66,46 L74,56 L84,56"
+        android:strokeColor="#A6F2C5"
+        android:strokeWidth="6"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+    <path
+        android:fillColor="#A6F2C5"
+        android:pathData="M56,24 L47,38 L54,38 L52,48 L62,34 L55,34 Z" />
+</vector>

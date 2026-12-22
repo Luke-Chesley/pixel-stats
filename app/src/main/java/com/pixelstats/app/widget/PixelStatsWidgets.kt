@@ -1,0 +1,509 @@
+package com.pixelstats.app.widget
+
+import android.content.Context
+import android.content.Intent
+import android.graphics.Color
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.glance.GlanceId
+import androidx.glance.GlanceModifier
+import androidx.glance.GlanceTheme
+import androidx.glance.Image
+import androidx.glance.ImageProvider
+import androidx.glance.action.clickable
+import androidx.glance.appwidget.GlanceAppWidget
+import androidx.glance.appwidget.GlanceAppWidgetManager
+import androidx.glance.appwidget.GlanceAppWidgetReceiver
+import androidx.glance.appwidget.action.actionStartActivity
+import androidx.glance.appwidget.cornerRadius
+import androidx.glance.appwidget.provideContent
+import androidx.glance.background
+import androidx.glance.layout.Alignment
+import androidx.glance.layout.Box
+import androidx.glance.layout.Column
+import androidx.glance.layout.ContentScale
+import androidx.glance.layout.Row
+import androidx.glance.layout.Spacer
+import androidx.glance.layout.fillMaxSize
+import androidx.glance.layout.fillMaxWidth
+import androidx.glance.layout.height
+import androidx.glance.layout.padding
+import androidx.glance.layout.size
+import androidx.glance.layout.width
+import androidx.glance.text.FontWeight
+import androidx.glance.text.Text
+import androidx.glance.text.TextStyle
+import com.pixelstats.app.MainActivity
+import com.pixelstats.app.PixelStatsApp
+import com.pixelstats.app.domain.LiveTelemetrySnapshot
+import com.pixelstats.app.domain.WidgetChartType
+import com.pixelstats.app.domain.WidgetConfig
+import com.pixelstats.app.domain.WidgetSurfaceStyle
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+
+abstract class BasePixelStatsWidget(private val defaultSizeClass: String) : GlanceAppWidget() {
+
+    override suspend fun provideGlance(context: Context, id: GlanceId) {
+        val app = context.applicationContext as PixelStatsApp
+        val appWidgetId = GlanceAppWidgetManager(context).getAppWidgetId(id)
+        val config = app.preferences.getWidgetConfig(appWidgetId, defaultSizeClass)
+
+        val snapshot = app.repository.collectSample(
+            forceDeepShizuku = false,
+            persistToDb = false,
+            isBackground = true
+        )
+        val agg = app.repository.getAggregatedStats(config.timeWindow, maxPoints = 20)
+        val bound = WidgetDataBinder.bind(config, snapshot, agg)
+
+        val isDark = (context.resources.configuration.uiMode and
+            android.content.res.Configuration.UI_MODE_NIGHT_MASK) ==
+            android.content.res.Configuration.UI_MODE_NIGHT_YES
+
+        // Resolve crisp Material You accent & track colors for the Bitmap charts
+        val accentColor = resolveDynamicAccent(context, isDark)
+        val trackColor = if (isDark) Color.argb(65, 255, 255, 255) else Color.argb(40, 0, 0, 0)
+
+        val openAppIntent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            putExtra(MainActivity.EXTRA_TARGET_TAB, config.primaryModule.targetTab)
+        }
+
+        provideContent {
+            GlanceTheme {
+                when (defaultSizeClass) {
+                    "medium" -> MediumWidgetContent(
+                        config = config,
+                        bound = bound,
+                        snapshot = snapshot,
+                        accentColor = accentColor,
+                        trackColor = trackColor,
+                        openIntent = openAppIntent
+                    )
+                    "large" -> LargeWidgetContent(
+                        config = config,
+                        bound = bound,
+                        snapshot = snapshot,
+                        accentColor = accentColor,
+                        trackColor = trackColor,
+                        openIntent = openAppIntent
+                    )
+                    else -> CompactWidgetContent(
+                        config = config,
+                        bound = bound,
+                        snapshot = snapshot,
+                        accentColor = accentColor,
+                        trackColor = trackColor,
+                        openIntent = openAppIntent
+                    )
+                }
+            }
+        }
+    }
+
+    private fun resolveDynamicAccent(context: Context, isDark: Boolean): Int {
+        return try {
+            val resId = if (isDark) android.R.color.system_accent1_200 else android.R.color.system_accent1_600
+            context.getColor(resId)
+        } catch (_: Throwable) {
+            if (isDark) Color.parseColor("#9CD6B2") else Color.parseColor("#2A6A4A")
+        }
+    }
+}
+
+class PixelStatsCompactWidget : BasePixelStatsWidget("compact")
+class PixelStatsMediumWidget : BasePixelStatsWidget("medium")
+class PixelStatsLargeWidget : BasePixelStatsWidget("large")
+
+class PixelStatsCompactWidgetReceiver : GlanceAppWidgetReceiver() {
+    override val glanceAppWidget: GlanceAppWidget = PixelStatsCompactWidget()
+    override fun onDeleted(context: Context, appWidgetIds: IntArray) {
+        super.onDeleted(context, appWidgetIds)
+        cleanupDeletedConfigs(context, appWidgetIds)
+    }
+}
+
+class PixelStatsMediumWidgetReceiver : GlanceAppWidgetReceiver() {
+    override val glanceAppWidget: GlanceAppWidget = PixelStatsMediumWidget()
+    override fun onDeleted(context: Context, appWidgetIds: IntArray) {
+        super.onDeleted(context, appWidgetIds)
+        cleanupDeletedConfigs(context, appWidgetIds)
+    }
+}
+
+class PixelStatsLargeWidgetReceiver : GlanceAppWidgetReceiver() {
+    override val glanceAppWidget: GlanceAppWidget = PixelStatsLargeWidget()
+    override fun onDeleted(context: Context, appWidgetIds: IntArray) {
+        super.onDeleted(context, appWidgetIds)
+        cleanupDeletedConfigs(context, appWidgetIds)
+    }
+}
+
+private fun cleanupDeletedConfigs(context: Context, appWidgetIds: IntArray) {
+    val app = context.applicationContext as? PixelStatsApp ?: return
+    CoroutineScope(Dispatchers.IO).launch {
+        appWidgetIds.forEach { app.preferences.removeWidgetConfig(it) }
+    }
+}
+
+@Composable
+private fun widgetSurfaceModifier(style: WidgetSurfaceStyle, openIntent: Intent): GlanceModifier {
+    val bgColor = when (style) {
+        WidgetSurfaceStyle.DYNAMIC -> GlanceTheme.colors.widgetBackground
+        WidgetSurfaceStyle.TINTED -> GlanceTheme.colors.secondaryContainer
+        WidgetSurfaceStyle.HIGH_CONTRAST -> GlanceTheme.colors.primaryContainer
+    }
+    return GlanceModifier
+        .fillMaxSize()
+        .cornerRadius(24.dp)
+        .background(bgColor)
+        .clickable(actionStartActivity(openIntent))
+        .padding(14.dp)
+}
+
+@Composable
+private fun CompactWidgetContent(
+    config: WidgetConfig,
+    bound: BoundWidgetModel,
+    snapshot: LiveTelemetrySnapshot,
+    accentColor: Int,
+    trackColor: Int,
+    openIntent: Intent
+) {
+    val primaryText = when (config.surfaceStyle) {
+        WidgetSurfaceStyle.HIGH_CONTRAST -> GlanceTheme.colors.onPrimaryContainer
+        WidgetSurfaceStyle.TINTED -> GlanceTheme.colors.onSecondaryContainer
+        WidgetSurfaceStyle.DYNAMIC -> GlanceTheme.colors.onSurface
+    }
+    val secondaryText = when (config.surfaceStyle) {
+        WidgetSurfaceStyle.HIGH_CONTRAST -> GlanceTheme.colors.onPrimaryContainer
+        WidgetSurfaceStyle.TINTED -> GlanceTheme.colors.onSecondaryContainer
+        WidgetSurfaceStyle.DYNAMIC -> GlanceTheme.colors.onSurfaceVariant
+    }
+
+    Column(
+        modifier = widgetSurfaceModifier(config.surfaceStyle, openIntent),
+        verticalAlignment = Alignment.Vertical.Top
+    ) {
+        // Header row: module + window pill
+        Row(
+            modifier = GlanceModifier.fillMaxWidth(),
+            verticalAlignment = Alignment.Vertical.CenterVertically
+        ) {
+            Text(
+                text = bound.title,
+                style = TextStyle(
+                    color = secondaryText,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Medium
+                ),
+                maxLines = 1,
+                modifier = GlanceModifier.defaultWeight()
+            )
+            Text(
+                text = config.timeWindow.shortLabel,
+                style = TextStyle(
+                    color = GlanceTheme.colors.primary,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Bold
+                ),
+                maxLines = 1
+            )
+        }
+
+        Spacer(GlanceModifier.height(4.dp))
+
+        // Main visual: Gauge OR Headline + Chart
+        if (config.chartType == WidgetChartType.GAUGE) {
+            val gaugeBmp = WidgetChartRenderer.renderGauge(
+                progress = bound.gaugeProgress,
+                sizePx = 180,
+                arcColor = accentColor,
+                trackColor = trackColor
+            )
+            Box(
+                modifier = GlanceModifier.fillMaxWidth().defaultWeight(),
+                contentAlignment = Alignment.Center
+            ) {
+                Image(
+                    provider = ImageProvider(gaugeBmp),
+                    contentDescription = bound.title,
+                    modifier = GlanceModifier.size(84.dp)
+                )
+                Text(
+                    text = bound.headlineValue,
+                    style = TextStyle(
+                        color = primaryText,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Bold
+                    ),
+                    maxLines = 1
+                )
+            }
+        } else {
+            Text(
+                text = bound.headlineValue,
+                style = TextStyle(
+                    color = primaryText,
+                    fontSize = 24.sp,
+                    fontWeight = FontWeight.Bold
+                ),
+                maxLines = 1
+            )
+            Spacer(GlanceModifier.height(6.dp))
+            Box(
+                modifier = GlanceModifier.fillMaxWidth().defaultWeight(),
+                contentAlignment = Alignment.Center
+            ) {
+                when (config.chartType) {
+                    WidgetChartType.BAR -> {
+                        val bmp = WidgetChartRenderer.renderBars(bound.series, 260, 88, accentColor, trackColor)
+                        Image(
+                            provider = ImageProvider(bmp),
+                            contentDescription = "Bar chart",
+                            contentScale = ContentScale.FillBounds,
+                            modifier = GlanceModifier.fillMaxWidth().height(42.dp)
+                        )
+                    }
+                    WidgetChartType.RAIL_STACK -> {
+                        val bmp = WidgetChartRenderer.renderStackedRails(snapshot.subsystemSlices, 260, 32, trackColor)
+                        Image(
+                            provider = ImageProvider(bmp),
+                            contentDescription = "ODPM rails",
+                            contentScale = ContentScale.FillBounds,
+                            modifier = GlanceModifier.fillMaxWidth().height(16.dp)
+                        )
+                    }
+                    WidgetChartType.STAT_GRID -> {
+                        Row(modifier = GlanceModifier.fillMaxWidth()) {
+                            bound.secondaryStats.take(2).forEach { (k, v) ->
+                                Column(modifier = GlanceModifier.defaultWeight()) {
+                                    Text(
+                                        text = k,
+                                        style = TextStyle(color = secondaryText, fontSize = 10.sp),
+                                        maxLines = 1
+                                    )
+                                    Text(
+                                        text = v,
+                                        style = TextStyle(
+                                            color = primaryText,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.Bold
+                                        ),
+                                        maxLines = 1
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    else -> {
+                        val bmp = WidgetChartRenderer.renderSparkline(bound.series, 260, 88, accentColor, trackColor)
+                        Image(
+                            provider = ImageProvider(bmp),
+                            contentDescription = "Sparkline",
+                            contentScale = ContentScale.FillBounds,
+                            modifier = GlanceModifier.fillMaxWidth().height(42.dp)
+                        )
+                    }
+                }
+            }
+        }
+
+        Spacer(GlanceModifier.height(4.dp))
+        Text(
+            text = bound.subValue,
+            style = TextStyle(color = secondaryText, fontSize = 10.sp),
+            maxLines = 1
+        )
+    }
+}
+
+@Composable
+private fun MediumWidgetContent(
+    config: WidgetConfig,
+    bound: BoundWidgetModel,
+    snapshot: LiveTelemetrySnapshot,
+    accentColor: Int,
+    trackColor: Int,
+    openIntent: Intent
+) {
+    val primaryText = GlanceTheme.colors.onSurface
+    val secondaryText = GlanceTheme.colors.onSurfaceVariant
+
+    Row(
+        modifier = widgetSurfaceModifier(config.surfaceStyle, openIntent),
+        verticalAlignment = Alignment.Vertical.CenterVertically
+    ) {
+        // Left side: Primary Metric + Chart
+        Column(modifier = GlanceModifier.defaultWeight()) {
+            Text(
+                text = "${bound.title} • ${config.timeWindow.shortLabel}",
+                style = TextStyle(color = secondaryText, fontSize = 11.sp, fontWeight = FontWeight.Medium),
+                maxLines = 1
+            )
+            Text(
+                text = bound.headlineValue,
+                style = TextStyle(color = primaryText, fontSize = 24.sp, fontWeight = FontWeight.Bold),
+                maxLines = 1
+            )
+            Spacer(GlanceModifier.height(6.dp))
+            val chartBmp = when (config.chartType) {
+                WidgetChartType.BAR -> WidgetChartRenderer.renderBars(bound.series, 300, 80, accentColor, trackColor)
+                WidgetChartType.RAIL_STACK -> WidgetChartRenderer.renderStackedRails(snapshot.subsystemSlices, 300, 28, trackColor)
+                else -> WidgetChartRenderer.renderSparkline(bound.series, 300, 80, accentColor, trackColor)
+            }
+            Image(
+                provider = ImageProvider(chartBmp),
+                contentDescription = "Chart",
+                contentScale = ContentScale.FillBounds,
+                modifier = GlanceModifier
+                    .fillMaxWidth()
+                    .height(if (config.chartType == WidgetChartType.RAIL_STACK) 16.dp else 40.dp)
+            )
+            Spacer(GlanceModifier.height(4.dp))
+            Text(
+                text = if (config.showScreenSplit) bound.screenSplitSummary else bound.subValue,
+                style = TextStyle(color = secondaryText, fontSize = 10.sp),
+                maxLines = 1
+            )
+        }
+
+        Spacer(GlanceModifier.width(12.dp))
+
+        // Right side: 3 customizable secondary stat chips
+        Column(
+            modifier = GlanceModifier.width(108.dp),
+            verticalAlignment = Alignment.Vertical.CenterVertically
+        ) {
+            bound.secondaryStats.take(3).forEachIndexed { idx, (label, value) ->
+                if (idx > 0) Spacer(GlanceModifier.height(6.dp))
+                Column(
+                    modifier = GlanceModifier
+                        .fillMaxWidth()
+                        .cornerRadius(12.dp)
+                        .background(GlanceTheme.colors.surfaceVariant)
+                        .padding(horizontal = 8.dp, vertical = 5.dp)
+                ) {
+                    Text(
+                        text = label,
+                        style = TextStyle(color = secondaryText, fontSize = 9.sp),
+                        maxLines = 1
+                    )
+                    Text(
+                        text = value,
+                        style = TextStyle(color = primaryText, fontSize = 12.sp, fontWeight = FontWeight.Bold),
+                        maxLines = 1
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun LargeWidgetContent(
+    config: WidgetConfig,
+    bound: BoundWidgetModel,
+    snapshot: LiveTelemetrySnapshot,
+    accentColor: Int,
+    trackColor: Int,
+    openIntent: Intent
+) {
+    val primaryText = GlanceTheme.colors.onSurface
+    val secondaryText = GlanceTheme.colors.onSurfaceVariant
+
+    Column(modifier = widgetSurfaceModifier(config.surfaceStyle, openIntent)) {
+        Row(
+            modifier = GlanceModifier.fillMaxWidth(),
+            verticalAlignment = Alignment.Vertical.CenterVertically
+        ) {
+            Column(modifier = GlanceModifier.defaultWeight()) {
+                Text(
+                    text = "PIXEL STATS • ${bound.title.uppercase()}",
+                    style = TextStyle(color = secondaryText, fontSize = 10.sp, fontWeight = FontWeight.Bold),
+                    maxLines = 1
+                )
+                Text(
+                    text = bound.headlineValue,
+                    style = TextStyle(color = primaryText, fontSize = 28.sp, fontWeight = FontWeight.Bold),
+                    maxLines = 1
+                )
+            }
+            Text(
+                text = bound.badge,
+                style = TextStyle(
+                    color = GlanceTheme.colors.primary,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold
+                ),
+                maxLines = 1
+            )
+        }
+
+        Spacer(GlanceModifier.height(10.dp))
+
+        val mainBmp = when (config.chartType) {
+            WidgetChartType.BAR -> WidgetChartRenderer.renderBars(bound.series, 420, 120, accentColor, trackColor)
+            else -> WidgetChartRenderer.renderSparkline(bound.series, 420, 120, accentColor, trackColor)
+        }
+        Image(
+            provider = ImageProvider(mainBmp),
+            contentDescription = "Main trend",
+            contentScale = ContentScale.FillBounds,
+            modifier = GlanceModifier.fillMaxWidth().height(64.dp)
+        )
+
+        Spacer(GlanceModifier.height(10.dp))
+
+        if (snapshot.subsystemSlices.isNotEmpty()) {
+            Text(
+                text = "Hardware Power Rails (ODPM)",
+                style = TextStyle(color = secondaryText, fontSize = 10.sp, fontWeight = FontWeight.Medium),
+                maxLines = 1
+            )
+            Spacer(GlanceModifier.height(4.dp))
+            val railsBmp = WidgetChartRenderer.renderStackedRails(snapshot.subsystemSlices, 420, 26, trackColor)
+            Image(
+                provider = ImageProvider(railsBmp),
+                contentDescription = "ODPM rails",
+                contentScale = ContentScale.FillBounds,
+                modifier = GlanceModifier.fillMaxWidth().height(14.dp)
+            )
+            Spacer(GlanceModifier.height(10.dp))
+        }
+
+        Row(modifier = GlanceModifier.fillMaxWidth()) {
+            bound.secondaryStats.take(3).forEachIndexed { idx, (label, value) ->
+                if (idx > 0) Spacer(GlanceModifier.width(6.dp))
+                Column(
+                    modifier = GlanceModifier
+                        .defaultWeight()
+                        .cornerRadius(14.dp)
+                        .background(GlanceTheme.colors.surfaceVariant)
+                        .padding(horizontal = 8.dp, vertical = 8.dp)
+                ) {
+                    Text(
+                        text = label,
+                        style = TextStyle(color = secondaryText, fontSize = 10.sp),
+                        maxLines = 1
+                    )
+                    Text(
+                        text = value,
+                        style = TextStyle(color = primaryText, fontSize = 13.sp, fontWeight = FontWeight.Bold),
+                        maxLines = 1
+                    )
+                }
+            }
+        }
+
+        Spacer(GlanceModifier.height(8.dp))
+        Text(
+            text = "${bound.subValue}  •  ${bound.screenSplitSummary}",
+            style = TextStyle(color = secondaryText, fontSize = 10.sp),
+            maxLines = 1
+        )
+    }
+}

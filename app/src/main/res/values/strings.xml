@@ -1,0 +1,9 @@
+<resources>
+    <string name="app_name">Pixel Stats</string>
+    <string name="widget_compact_label">Pixel Stats (2×2)</string>
+    <string name="widget_medium_label">Pixel Stats (4×2)</string>
+    <string name="widget_large_label">Pixel Stats (4×4)</string>
+    <string name="widget_compact_desc">Customizable 2×2 power, thermal, CPU, RAM, or rail stat with live chart.</string>
+    <string name="widget_medium_desc">Customizable 4×2 multi-stat strip with trend graph or ODPM rail breakdown.</string>
+    <string name="widget_large_desc">Customizable 4×4 mini system dashboard with power rails and history rollups.</string>
+</resources>

@@ -8,10 +8,9 @@ import androidx.room.RoomDatabase
 @Database(
     entities = [
         TelemetrySampleEntity::class,
-        PowerRailSampleEntity::class,
         SelfMetricEntity::class
     ],
-    version = 1,
+    version = 2,
     exportSchema = false
 )
 abstract class PixelStatsDatabase : RoomDatabase() {

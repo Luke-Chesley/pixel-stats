@@ -4,7 +4,7 @@ import androidx.room.Dao
 import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
-import kotlinx.coroutines.flow.Flow
+import androidx.room.Transaction
 
 @Dao
 interface TelemetryDao {
@@ -13,25 +13,27 @@ interface TelemetryDao {
     suspend fun insertSample(sample: TelemetrySampleEntity)
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun insertRailSamples(samples: List<PowerRailSampleEntity>)
-
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertSelfMetric(metric: SelfMetricEntity)
+
+    @Transaction
+    suspend fun recordSampleBundle(
+        sample: TelemetrySampleEntity,
+        selfMetric: SelfMetricEntity,
+        pruneCutoffMs: Long?
+    ) {
+        insertSample(sample)
+        insertSelfMetric(selfMetric)
+        if (pruneCutoffMs != null) {
+            pruneSamplesBefore(pruneCutoffMs)
+            pruneSelfMetricsBefore(pruneCutoffMs)
+        }
+    }
 
     @Query("SELECT * FROM telemetry_samples WHERE timestampMs >= :sinceMs ORDER BY timestampMs ASC")
     suspend fun getSamplesSince(sinceMs: Long): List<TelemetrySampleEntity>
 
-    @Query("SELECT * FROM telemetry_samples WHERE timestampMs >= :sinceMs ORDER BY timestampMs ASC")
-    fun observeSamplesSince(sinceMs: Long): Flow<List<TelemetrySampleEntity>>
-
-    @Query("SELECT * FROM telemetry_samples ORDER BY timestampMs DESC LIMIT :limit")
-    suspend fun getLatestSamples(limit: Int): List<TelemetrySampleEntity>
-
     @Query("SELECT MAX(timestampMs) FROM telemetry_samples WHERE isCharging = 1")
     suspend fun getLastChargingTimestamp(): Long?
-
-    @Query("SELECT * FROM power_rail_samples WHERE timestampMs >= :sinceMs ORDER BY timestampMs ASC")
-    suspend fun getRailSamplesSince(sinceMs: Long): List<PowerRailSampleEntity>
 
     @Query("SELECT * FROM self_metric_samples WHERE timestampMs >= :sinceMs ORDER BY timestampMs ASC")
     suspend fun getSelfMetricsSince(sinceMs: Long): List<SelfMetricEntity>
@@ -44,9 +46,6 @@ interface TelemetryDao {
 
     @Query("DELETE FROM telemetry_samples WHERE timestampMs < :cutoffMs")
     suspend fun pruneSamplesBefore(cutoffMs: Long)
-
-    @Query("DELETE FROM power_rail_samples WHERE timestampMs < :cutoffMs")
-    suspend fun pruneRailSamplesBefore(cutoffMs: Long)
 
     @Query("DELETE FROM self_metric_samples WHERE timestampMs < :cutoffMs")
     suspend fun pruneSelfMetricsBefore(cutoffMs: Long)

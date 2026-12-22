@@ -9,23 +9,13 @@ import android.graphics.Path
 import android.graphics.RectF
 import android.graphics.Shader
 import com.pixelstats.app.domain.SubsystemPowerSlice
+import com.pixelstats.app.ui.components.subsystemColorArgb
 
 /**
  * Renders crisp anti-aliased charts into Bitmaps for Jetpack Glance home-screen widgets
  * (Sparkline, Rounded Bars, Radial Gauge, and Stacked ODPM Rail Breakdown).
  */
 object WidgetChartRenderer {
-
-    private val railPalette = intArrayOf(
-        Color.parseColor("#4285F4"), // CPU
-        Color.parseColor("#34A853"), // Display
-        Color.parseColor("#FBBC04"), // Modem
-        Color.parseColor("#EA4335"), // GPU
-        Color.parseColor("#A142F4"), // TPU / AI
-        Color.parseColor("#00ACC1"), // Wi-Fi & BT
-        Color.parseColor("#FF7043"), // Memory
-        Color.parseColor("#78909C")  // SoC / Other
-    )
 
     fun renderSparkline(
         values: List<Float>,
@@ -207,7 +197,7 @@ object WidgetChartRenderer {
         visible.forEachIndexed { idx, slice ->
             val segW = (slice.sharePct / totalShare).toFloat() * w
             val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = railColor(slice.groupName, idx)
+                color = subsystemColorArgb(slice.groupName, idx)
             }
             val right = (cursorX + segW - gap).coerceAtLeast(cursorX + 4f)
             canvas.drawRect(cursorX, 0f, right.coerceAtMost(w), h, paint)
@@ -215,16 +205,5 @@ object WidgetChartRenderer {
         }
         canvas.restore()
         return bmp
-    }
-
-    private fun railColor(groupName: String, idx: Int): Int = when (groupName) {
-        "CPU" -> railPalette[0]
-        "Display" -> railPalette[1]
-        "Modem" -> railPalette[2]
-        "GPU" -> railPalette[3]
-        "TPU / AI" -> railPalette[4]
-        "Wi-Fi & BT" -> railPalette[5]
-        "Memory" -> railPalette[6]
-        else -> railPalette[idx % railPalette.size]
     }
 }

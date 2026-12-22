@@ -21,6 +21,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -99,6 +100,18 @@ val SubsystemPalette = listOf(
     Color(0xFF78909C)  // SoC & Infra
 )
 
+private val SubsystemPaletteArgb = intArrayOf(
+    0xFF4285F4.toInt(), // CPU
+    0xFF34A853.toInt(), // Display
+    0xFFFBBC04.toInt(), // Modem
+    0xFFEA4335.toInt(), // GPU
+    0xFFA142F4.toInt(), // TPU / AI
+    0xFF00ACC1.toInt(), // Wi-Fi & BT
+    0xFFFF7043.toInt(), // Memory
+    0xFF8D6E63.toInt(), // Camera / Media
+    0xFF78909C.toInt()  // SoC & Infra
+)
+
 fun subsystemColor(name: String, index: Int): Color = when (name) {
     "CPU" -> SubsystemPalette[0]
     "Display" -> SubsystemPalette[1]
@@ -109,6 +122,18 @@ fun subsystemColor(name: String, index: Int): Color = when (name) {
     "Memory" -> SubsystemPalette[6]
     "Camera", "Media" -> SubsystemPalette[7]
     else -> SubsystemPalette[index % SubsystemPalette.size]
+}
+
+fun subsystemColorArgb(name: String, index: Int): Int = when (name) {
+    "CPU" -> SubsystemPaletteArgb[0]
+    "Display" -> SubsystemPaletteArgb[1]
+    "Modem" -> SubsystemPaletteArgb[2]
+    "GPU" -> SubsystemPaletteArgb[3]
+    "TPU / AI" -> SubsystemPaletteArgb[4]
+    "Wi-Fi & BT" -> SubsystemPaletteArgb[5]
+    "Memory" -> SubsystemPaletteArgb[6]
+    "Camera", "Media" -> SubsystemPaletteArgb[7]
+    else -> SubsystemPaletteArgb[index % SubsystemPaletteArgb.size]
 }
 
 @Composable
@@ -167,6 +192,8 @@ fun SparklineChart(
     strokeWidthDp: Dp = 2.5.dp
 ) {
     val emptyColor = MaterialTheme.colorScheme.outlineVariant
+    val linePath = remember { Path() }
+    val fillPath = remember { Path() }
     Canvas(modifier = modifier) {
         val w = size.width
         val h = size.height
@@ -187,8 +214,8 @@ fun SparklineChart(
         val usableH = (h - padY * 2f).coerceAtLeast(1f)
         val stepX = w / (values.size - 1).coerceAtLeast(1)
 
-        val linePath = Path()
-        val fillPath = Path()
+        linePath.rewind()
+        fillPath.rewind()
 
         values.forEachIndexed { i, v ->
             val x = i * stepX
@@ -302,7 +329,7 @@ fun RadialGauge(
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
             Text(
                 text = centerLabel,
-                style = MaterialTheme.typography.titleMedium,
+                style = MaterialTheme.typography.titleMedium.copy(fontFeatureSettings = "tnum"),
                 fontWeight = FontWeight.Bold,
                 color = MaterialTheme.colorScheme.onSurface
             )
@@ -320,7 +347,7 @@ fun StackedSubsystemBar(
     slices: List<SubsystemPowerSlice>,
     modifier: Modifier = Modifier
 ) {
-    val topSlices = slices.filter { it.sharePct >= 0.5 }.take(6)
+    val topSlices = remember(slices) { slices.filter { it.sharePct >= 0.5 }.take(6) }
     Column(modifier = modifier.fillMaxWidth()) {
         Row(
             modifier = Modifier
@@ -341,13 +368,12 @@ fun StackedSubsystemBar(
         }
         Spacer(Modifier.height(10.dp))
         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            topSlices.chunked(2).forEach { pair ->
+            topSlices.withIndex().chunked(2).forEach { pair ->
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                    pair.forEach { slice ->
-                        val idx = topSlices.indexOf(slice)
+                    pair.forEach { (idx, slice) ->
                         Row(
                             modifier = Modifier.weight(1f),
                             verticalAlignment = Alignment.CenterVertically
@@ -372,7 +398,7 @@ fun StackedSubsystemBar(
                                 } else {
                                     String.format(Locale.US, "%.0f%%", slice.sharePct)
                                 },
-                                style = MaterialTheme.typography.labelSmall,
+                                style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
                                 fontWeight = FontWeight.Medium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -410,7 +436,7 @@ fun MetricPill(
             Spacer(Modifier.height(2.dp))
             Text(
                 text = value,
-                style = MaterialTheme.typography.titleSmall,
+                style = MaterialTheme.typography.titleSmall.copy(fontFeatureSettings = "tnum"),
                 fontWeight = FontWeight.SemiBold,
                 color = MaterialTheme.colorScheme.onSurface,
                 maxLines = 1,

@@ -80,8 +80,14 @@ class WidgetConfigActivity : ComponentActivity() {
         // Default to CANCELED if the user backs out before saving
         setResult(RESULT_CANCELED, Intent().putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, appWidgetId))
 
+        val providerInfo = AppWidgetManager.getInstance(this).getAppWidgetInfo(appWidgetId)
+        if (providerInfo == null || providerInfo.provider.packageName != packageName) {
+            finish()
+            return
+        }
+
         val app = application as PixelStatsApp
-        val detectedSize = detectWidgetSizeClass(appWidgetId)
+        val detectedSize = detectWidgetSizeClass(providerInfo.provider.className)
 
         setContent {
             PixelStatsTheme {
@@ -101,11 +107,10 @@ class WidgetConfigActivity : ComponentActivity() {
         }
     }
 
-    private fun detectWidgetSizeClass(appWidgetId: Int): String {
-        val provider = AppWidgetManager.getInstance(this).getAppWidgetInfo(appWidgetId)?.provider?.className
+    private fun detectWidgetSizeClass(providerClassName: String): String {
         return when {
-            provider?.contains("Medium") == true -> "medium"
-            provider?.contains("Large") == true -> "large"
+            providerClassName.contains("Medium") -> "medium"
+            providerClassName.contains("Large") -> "large"
             else -> "compact"
         }
     }
@@ -154,12 +159,14 @@ private fun WidgetConfigScreen(
                     onClick = {
                         scope.launch {
                             app.preferences.saveWidgetConfig(config)
-                            val mgr = GlanceAppWidgetManager(app)
-                            val glanceId = mgr.getGlanceIdBy(appWidgetId)
-                            when (detectedSizeClass) {
-                                "medium" -> PixelStatsMediumWidget().update(app, glanceId)
-                                "large" -> PixelStatsLargeWidget().update(app, glanceId)
-                                else -> PixelStatsCompactWidget().update(app, glanceId)
+                            runCatching {
+                                val mgr = GlanceAppWidgetManager(app)
+                                val glanceId = mgr.getGlanceIdBy(appWidgetId)
+                                when (detectedSizeClass) {
+                                    "medium" -> PixelStatsMediumWidget().update(app, glanceId)
+                                    "large" -> PixelStatsLargeWidget().update(app, glanceId)
+                                    else -> PixelStatsCompactWidget().update(app, glanceId)
+                                }
                             }
                             onSaved()
                         }

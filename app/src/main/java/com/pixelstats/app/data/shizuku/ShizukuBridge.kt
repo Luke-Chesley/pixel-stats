@@ -10,10 +10,15 @@ import com.pixelstats.app.BuildConfig
 import com.pixelstats.app.IShellService
 import com.pixelstats.app.domain.ShizukuStatus
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -23,16 +28,19 @@ import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Manages Shizuku permission, lifecycle, and timeout-guarded UserService binding.
- * Explicitly detects the Android 17 official-Shizuku bindUserService hang so users
- * get actionable guidance to use an Android 17-compatible Shizuku fork if needed.
+ * Executes only fixed DiagnosticCommand IDs and auto-unbinds after 20s of inactivity
+ * so the uid-2000 shell process does not remain resident unnecessarily.
  */
 class ShizukuBridge(private val context: Context) {
 
     companion object {
         const val REQUEST_CODE = 1107
         private const val BIND_TIMEOUT_MS = 5_000L
+        private const val EXEC_TIMEOUT_MS = 5_000L
+        private const val IDLE_UNBIND_DELAY_MS = 20_000L
         private val KNOWN_SHIZUKU_PACKAGES = listOf(
             "moe.shizuku.privileged.api",
+            "af.shizuku.plus.api",
             "io.github.vvb2060.shizuku",
             "moe.shizuku.plus"
         )
@@ -44,10 +52,14 @@ class ShizukuBridge(private val context: Context) {
     private val commandCounter = AtomicLong(0L)
     val commandsRun: Long get() = commandCounter.get()
 
+    private val bridgeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val bindMutex = Mutex()
+
     @Volatile
     private var shellService: IShellService? = null
     private var pendingConnect: CompletableDeferred<IShellService?>? = null
+    @Volatile
+    private var idleUnbindJob: Job? = null
 
     private val userServiceArgs by lazy {
         Shizuku.UserServiceArgs(
@@ -139,6 +151,7 @@ class ShizukuBridge(private val context: Context) {
 
     suspend fun ensureConnected(): Boolean = withContext(Dispatchers.IO) {
         bindMutex.withLock {
+            idleUnbindJob?.cancel()
             val existing = shellService
             if (existing != null && existing.asBinder().isBinderAlive) {
                 _status.value = ShizukuStatus.CONNECTED
@@ -180,14 +193,17 @@ class ShizukuBridge(private val context: Context) {
         }
     }
 
-    suspend fun exec(command: String, maxBytes: Int = 256 * 1024): String? =
+    suspend fun exec(command: DiagnosticCommand, maxBytes: Int = 256 * 1024): String? =
         withContext(Dispatchers.IO) {
             if (!ensureConnected()) return@withContext null
             val service = shellService ?: return@withContext null
             try {
                 commandCounter.incrementAndGet()
-                val result = service.execCommand(command, maxBytes)
-                if (result.startsWith("ERROR:")) null else result
+                val result = withTimeoutOrNull(EXEC_TIMEOUT_MS) {
+                    service.runDiagnostic(command.id, maxBytes)
+                }
+                scheduleIdleUnbind()
+                if (result == null || result.startsWith("ERROR:")) null else result
             } catch (_: Throwable) {
                 shellService = null
                 refreshStatus()
@@ -195,12 +211,25 @@ class ShizukuBridge(private val context: Context) {
             }
         }
 
+    private fun scheduleIdleUnbind() {
+        idleUnbindJob?.cancel()
+        idleUnbindJob = bridgeScope.launch {
+            delay(IDLE_UNBIND_DELAY_MS)
+            unbind()
+        }
+    }
+
     fun unbind() {
+        idleUnbindJob?.cancel()
+        idleUnbindJob = null
         try {
-            Shizuku.unbindUserService(userServiceArgs, serviceConnection, true)
+            if (shellService != null) {
+                Shizuku.unbindUserService(userServiceArgs, serviceConnection, true)
+            }
         } catch (_: Throwable) {
         }
         shellService = null
+        refreshStatus()
     }
 
     private fun isAnyShizukuInstalled(): Boolean {

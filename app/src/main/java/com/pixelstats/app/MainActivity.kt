@@ -10,12 +10,6 @@ import androidx.activity.viewModels
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Bolt
-import androidx.compose.material.icons.rounded.Dashboard
-import androidx.compose.material.icons.rounded.Memory
-import androidx.compose.material.icons.rounded.Refresh
-import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -26,8 +20,12 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
@@ -39,12 +37,15 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.pixelstats.app.ui.DashboardViewModel
+import com.pixelstats.app.ui.components.PixelIcons
 import com.pixelstats.app.ui.screens.OverviewScreen
 import com.pixelstats.app.ui.screens.PowerScreen
 import com.pixelstats.app.ui.screens.SelfAndSettingsScreen
 import com.pixelstats.app.ui.screens.SystemScreen
 import com.pixelstats.app.ui.theme.PixelStatsTheme
 import com.pixelstats.app.ui.widgetconfig.WidgetConfigActivity
+
+private data class TabNavEvent(val tab: Int, val seq: Long)
 
 class MainActivity : ComponentActivity() {
 
@@ -53,18 +54,22 @@ class MainActivity : ComponentActivity() {
     }
 
     private val viewModel: DashboardViewModel by viewModels()
-    private var initialTab by mutableIntStateOf(0)
+    private var navSeq = 0L
+    private var navEvent by mutableStateOf(TabNavEvent(0, 0L))
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        initialTab = intent?.getIntExtra(EXTRA_TARGET_TAB, 0)?.coerceIn(0, 3) ?: 0
+        val startTab = intent?.getIntExtra(EXTRA_TARGET_TAB, 0)?.coerceIn(0, 3) ?: 0
+        if (savedInstanceState == null) {
+            navEvent = TabNavEvent(startTab, ++navSeq)
+        }
 
         setContent {
             PixelStatsTheme {
                 PixelStatsRoot(
                     viewModel = viewModel,
-                    initialTab = initialTab
+                    navEvent = navEvent
                 )
             }
         }
@@ -75,7 +80,7 @@ class MainActivity : ComponentActivity() {
         setIntent(intent)
         val requested = intent.getIntExtra(EXTRA_TARGET_TAB, -1)
         if (requested in 0..3) {
-            initialTab = requested
+            navEvent = TabNavEvent(requested, ++navSeq)
         }
     }
 }
@@ -86,7 +91,7 @@ private data class NavTab(val label: String, val icon: ImageVector)
 @Composable
 private fun PixelStatsRoot(
     viewModel: DashboardViewModel,
-    initialTab: Int
+    navEvent: TabNavEvent
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -115,14 +120,24 @@ private fun PixelStatsRoot(
     val shizukuEnabled by viewModel.shizukuEnabled.collectAsStateWithLifecycle()
     val placedWidgets by viewModel.placedWidgets.collectAsStateWithLifecycle()
 
-    var currentTab by rememberSaveable(initialTab) { mutableIntStateOf(initialTab) }
+    var currentTab by rememberSaveable { mutableIntStateOf(navEvent.tab) }
+    var handledSeq by rememberSaveable { mutableLongStateOf(navEvent.seq) }
 
-    val tabs = listOf(
-        NavTab("Overview", Icons.Rounded.Dashboard),
-        NavTab("Power", Icons.Rounded.Bolt),
-        NavTab("System", Icons.Rounded.Memory),
-        NavTab("Self", Icons.Rounded.Tune)
-    )
+    LaunchedEffect(navEvent.seq) {
+        if (navEvent.seq != handledSeq) {
+            currentTab = navEvent.tab
+            handledSeq = navEvent.seq
+        }
+    }
+
+    val tabs = remember {
+        listOf(
+            NavTab("Overview", PixelIcons.Dashboard),
+            NavTab("Power", PixelIcons.Bolt),
+            NavTab("System", PixelIcons.Memory),
+            NavTab("Self", PixelIcons.Tune)
+        )
+    }
 
     Scaffold(
         topBar = {
@@ -140,7 +155,7 @@ private fun PixelStatsRoot(
                 },
                 actions = {
                     IconButton(onClick = { viewModel.forceRefreshNow() }) {
-                        Icon(Icons.Rounded.Refresh, contentDescription = "Refresh now")
+                        Icon(PixelIcons.Refresh, contentDescription = "Refresh now")
                     }
                 }
             )

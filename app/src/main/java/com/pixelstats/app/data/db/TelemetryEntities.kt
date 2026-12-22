@@ -29,20 +29,6 @@ data class TelemetrySampleEntity(
 )
 
 @Entity(
-    tableName = "power_rail_samples",
-    indices = [Index(value = ["timestampMs"]), Index(value = ["subsystemGroup"])]
-)
-data class PowerRailSampleEntity(
-    @PrimaryKey(autoGenerate = true) val id: Long = 0L,
-    val timestampMs: Long,
-    val rawName: String,
-    val subsystemGroup: String,
-    val powerMw: Double,
-    val energyUws: Long,
-    val isScreenOn: Boolean
-)
-
-@Entity(
     tableName = "self_metric_samples",
     indices = [Index(value = ["timestampMs"])]
 )

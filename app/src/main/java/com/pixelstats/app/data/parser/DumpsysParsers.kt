@@ -10,9 +10,12 @@ import com.pixelstats.app.domain.ThermalSensorReading
 
 /**
  * Pure Kotlin parsers verified directly against Pixel 11 Pro ("grizzly", Android 17 / API 37)
- * dumpsys output. Designed to be streaming/line-oriented to keep heap allocations low.
+ * dumpsys and Toybox ps output. Uses line-length guards and line-oriented parsing to avoid
+ * ReDoS and stay within Android 17 memory limits.
  */
 object DumpsysParsers {
+
+    private const val MAX_LINE_LENGTH = 2048
 
     data class ThermalDumpResult(
         val thermalStatus: Int,
@@ -53,6 +56,7 @@ object DumpsysParsers {
 
         var section = ""
         raw.lineSequence().forEach { rawLine ->
+            if (rawLine.length > MAX_LINE_LENGTH) return@forEach
             val line = rawLine.trim()
             when {
                 line.startsWith("Thermal Status:") -> {
@@ -143,9 +147,14 @@ object DumpsysParsers {
     private val componentLineRegex =
         Regex("""^([A-Za-z0-9_]+):\s*([\d.]+)\s+apps:\s*([\d.]+)""")
     private val uidPowerRegex =
-        Regex("""^Uid\s+(u\d+a\d+|\d+):\s*([\d.]+)(?:\s*\(([^)]+)\))?""")
+        Regex("""^Uid\s+(u\d+(?:a|s|i|sdk)\d+|\d+):\s*([\d.]+)(?:\s*\(([^)]+)\))?""")
     private val detailTokenRegex =
         Regex("""([a-zA-Z0-9_]+)=([\d.]+)""")
+
+    private val uidAppRegex = Regex("""u(\d+)a(\d+)""")
+    private val uidSysRegex = Regex("""u(\d+)s(\d+)""")
+    private val uidIsoRegex = Regex("""u(\d+)i(\d+)""")
+    private val uidSdkRegex = Regex("""u(\d+)sdk(\d+)""")
 
     fun parseBatteryStats(
         raw: String,
@@ -153,6 +162,7 @@ object DumpsysParsers {
         uidResolver: (Int) -> Pair<String, String> = { uid -> "uid.$uid" to "UID $uid" }
     ): BatteryStatsResult {
         var inPowerSection = false
+        var sectionHeaderIndent = 0
         var subSection = "global"
         var capacity = 4970.0
         var computedDrain = 0.0
@@ -164,20 +174,23 @@ object DumpsysParsers {
         val uidEntries = mutableListOf<AppDrainEntry>()
 
         raw.lineSequence().forEach { rawLine ->
+            if (rawLine.length > MAX_LINE_LENGTH) return@forEach
             val trimmed = rawLine.trim()
             if (!inPowerSection) {
                 if (trimmed.startsWith("Estimated power use (mAh):")) {
                     inPowerSection = true
+                    sectionHeaderIndent = rawLine.indexOfFirst { !it.isWhitespace() }.coerceAtLeast(0)
                 }
                 return@forEach
             }
 
-            // End of Estimated power use block when indentation resets to a new top-level section
-            if (trimmed.isEmpty() || (rawLine.isNotEmpty() && !rawLine[0].isWhitespace())) {
-                if (globalComponents.isNotEmpty() || uidEntries.isNotEmpty()) {
-                    inPowerSection = false
-                    return@forEach
-                }
+            // Do not exit on blank lines: Android batterystats separates Global / Per-app with blank lines.
+            if (trimmed.isEmpty()) return@forEach
+
+            val leadingSpaces = rawLine.indexOfFirst { !it.isWhitespace() }
+            if (leadingSpaces in 0..sectionHeaderIndent) {
+                inPowerSection = false
+                return@forEach
             }
 
             capacityRegex.find(trimmed)?.let { m ->
@@ -269,11 +282,29 @@ object DumpsysParsers {
     }
 
     internal fun parseAndroidUid(token: String): Int? {
-        token.toIntOrNull()?.let { return it }
-        val m = Regex("""u(\d+)a(\d+)""").matchEntire(token.trim()) ?: return null
-        val user = m.groupValues[1].toIntOrNull() ?: return null
-        val appId = m.groupValues[2].toIntOrNull() ?: return null
-        return user * 100_000 + 10_000 + appId
+        val trimmed = token.trim()
+        trimmed.toIntOrNull()?.let { return it }
+        uidAppRegex.matchEntire(trimmed)?.let { m ->
+            val user = m.groupValues[1].toIntOrNull() ?: return null
+            val appId = m.groupValues[2].toIntOrNull() ?: return null
+            return user * 100_000 + 10_000 + appId
+        }
+        uidSysRegex.matchEntire(trimmed)?.let { m ->
+            val user = m.groupValues[1].toIntOrNull() ?: return null
+            val sysId = m.groupValues[2].toIntOrNull() ?: return null
+            return user * 100_000 + sysId
+        }
+        uidIsoRegex.matchEntire(trimmed)?.let { m ->
+            val user = m.groupValues[1].toIntOrNull() ?: return null
+            val isoId = m.groupValues[2].toIntOrNull() ?: return null
+            return user * 100_000 + 99_000 + isoId
+        }
+        uidSdkRegex.matchEntire(trimmed)?.let { m ->
+            val user = m.groupValues[1].toIntOrNull() ?: return null
+            val sdkId = m.groupValues[2].toIntOrNull() ?: return null
+            return user * 100_000 + 20_000 + sdkId
+        }
+        return null
     }
 
     private val cpuTotalRegex = Regex("""([\d.]+)%\s+TOTAL:""")
@@ -283,6 +314,7 @@ object DumpsysParsers {
         var total = 0.0
         val procs = mutableListOf<ProcessUsageEntry>()
         raw.lineSequence().forEach { line ->
+            if (line.length > MAX_LINE_LENGTH) return@forEach
             cpuTotalRegex.find(line)?.let { m ->
                 total = m.groupValues[1].toDoubleOrNull() ?: total
             }
@@ -301,6 +333,28 @@ object DumpsysParsers {
         )
     }
 
+    // Matches Toybox `ps -A -o PID,RSS,ARGS` lines, skipping headers and kernel threads
+    private val psLineRegex = Regex("""^\s*(\d+)\s+(\d+)\s+(.+)$""")
+    private val whitespaceRegex = Regex("""\s+""")
+
+    fun parsePsMemoryProcesses(raw: String): List<ProcessUsageEntry> {
+        val procs = mutableListOf<ProcessUsageEntry>()
+        raw.lineSequence().forEach { line ->
+            if (line.length > MAX_LINE_LENGTH) return@forEach
+            val trimmed = line.trim()
+            if (trimmed.isEmpty() || trimmed.startsWith("PID")) return@forEach
+            val m = psLineRegex.find(line) ?: return@forEach
+            val pid = m.groupValues[1].toIntOrNull() ?: return@forEach
+            val rssKb = m.groupValues[2].toDoubleOrNull() ?: return@forEach
+            if (rssKb <= 0.0) return@forEach
+            val args = m.groupValues[3].trim()
+            if (args.startsWith("[") && args.endsWith("]")) return@forEach
+            val name = args.split(whitespaceRegex, limit = 2).first()
+            procs += ProcessUsageEntry(pid = pid, name = name, memoryMb = rssKb / 1024.0)
+        }
+        return procs.sortedByDescending { it.memoryMb }.take(15)
+    }
+
     // Matches lines like: "  215,432K: com.android.systemui (pid 2145 / activities)"
     private val pssProcRegex = Regex("""^\s*([\d,]+)K:\s+([^\s(]+)\s+\(pid\s+(\d+)""")
 
@@ -308,6 +362,7 @@ object DumpsysParsers {
         var inSection = false
         val procs = mutableListOf<ProcessUsageEntry>()
         raw.lineSequence().forEach { line ->
+            if (line.length > MAX_LINE_LENGTH) return@forEach
             val trimmed = line.trim()
             if (trimmed.startsWith("Total PSS by process:")) {
                 inSection = true
@@ -335,7 +390,8 @@ object DumpsysParsers {
         var swapTotalKb = 0L
         var swapFreeKb = 0L
         raw.lineSequence().forEach { line ->
-            val parts = line.trim().split(Regex("""\s+"""))
+            if (line.length > MAX_LINE_LENGTH) return@forEach
+            val parts = line.trim().split(whitespaceRegex)
             if (parts.size >= 2) {
                 val value = parts[1].toLongOrNull() ?: return@forEach
                 when (parts[0]) {
@@ -362,6 +418,7 @@ object DumpsysParsers {
         val result = linkedMapOf<String, BluetoothDeviceBattery>()
         var lastAddress: String? = null
         raw.lineSequence().forEach { line ->
+            if (line.length > MAX_LINE_LENGTH) return@forEach
             btDeviceRegex.find(line)?.let { m ->
                 val addr = m.groupValues[1].uppercase()
                 val name = m.groupValues[2].trim().removeSurrounding("\"")

@@ -1,8 +1,6 @@
 package com.pixelstats.app.ui.screens
 
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -133,10 +131,14 @@ fun PowerScreen(snapshot: LiveTelemetrySnapshot) {
                         StackedSubsystemBar(slices = snapshot.subsystemSlices)
                     }
 
-                    val railsToShow = if (showAllRails) snapshot.rails else snapshot.rails.take(8)
+                    val railsToShow = remember(snapshot.rails, showAllRails) {
+                        if (showAllRails) snapshot.rails else snapshot.rails.take(8)
+                    }
                     if (railsToShow.isNotEmpty()) {
                         Spacer(Modifier.height(14.dp))
-                        val maxRailPower = railsToShow.maxOf { it.powerMw }.coerceAtLeast(1.0)
+                        val maxRailPower = remember(railsToShow) {
+                            railsToShow.maxOf { it.powerMw }.coerceAtLeast(1.0)
+                        }
                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             railsToShow.forEach { rail ->
                                 Column(modifier = Modifier.fillMaxWidth()) {
@@ -159,7 +161,7 @@ fun PowerScreen(snapshot: LiveTelemetrySnapshot) {
                                             } else {
                                                 String.format(Locale.US, "%.1f mWh", rail.energyUws / 3_600_000.0)
                                             },
-                                            style = MaterialTheme.typography.labelMedium,
+                                            style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
                                             fontWeight = FontWeight.SemiBold,
                                             color = MaterialTheme.colorScheme.primary
                                         )
@@ -199,11 +201,15 @@ fun PowerScreen(snapshot: LiveTelemetrySnapshot) {
                             )
                         )
                         Spacer(Modifier.height(10.dp))
-                        val sortedComps = gb.components.entries
-                            .filter { it.value >= 0.05 }
-                            .sortedByDescending { it.value }
-                            .take(10)
-                        val maxComp = sortedComps.maxOfOrNull { it.value }?.coerceAtLeast(0.1) ?: 1.0
+                        val sortedComps = remember(gb.components) {
+                            gb.components.entries
+                                .filter { it.value >= 0.05 }
+                                .sortedByDescending { it.value }
+                                .take(10)
+                        }
+                        val maxComp = remember(sortedComps) {
+                            sortedComps.maxOfOrNull { it.value }?.coerceAtLeast(0.1) ?: 1.0
+                        }
                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             sortedComps.forEach { (comp, totalMah) ->
                                 val onMah = gb.screenOnComponents[comp] ?: 0.0
@@ -325,13 +331,13 @@ private fun AppDrainRowCard(entry: AppDrainEntry) {
                 Column(horizontalAlignment = Alignment.End) {
                     Text(
                         text = TelemetryFormatters.formatMah(entry.totalMah),
-                        style = MaterialTheme.typography.titleSmall,
+                        style = MaterialTheme.typography.titleSmall.copy(fontFeatureSettings = "tnum"),
                         fontWeight = FontWeight.Bold,
                         color = MaterialTheme.colorScheme.primary
                     )
                     Text(
                         text = String.format(Locale.US, "%.1f%%", entry.sharePct),
-                        style = MaterialTheme.typography.labelSmall,
+                        style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }

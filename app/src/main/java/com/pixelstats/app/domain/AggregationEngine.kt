@@ -64,6 +64,8 @@ object AggregationEngine {
         var screenOffCount = 0
         var screenOnDropPct = 0.0
         var screenOffDropPct = 0.0
+        var screenOnEnergyMwh = 0.0
+        var screenOffEnergyMwh = 0.0
 
         for (i in sorted.indices) {
             val curr = sorted[i]
@@ -83,16 +85,19 @@ object AggregationEngine {
                 if (!curr.isCharging && !prev.isCharging) {
                     val midMw = (abs(prev.powerMw) + abs(curr.powerMw)) / 2.0
                     val midVoltageV = ((prev.voltageMv + curr.voltageMv) / 2000.0).coerceAtLeast(3.4)
-                    totalEnergyMwh += midMw * dtHours
+                    val intervalMwh = midMw * dtHours
+                    totalEnergyMwh += intervalMwh
                     totalDrainMah += (midMw / midVoltageV) * dtHours
 
                     val pctDrop = (prev.batteryLevelPct - curr.batteryLevelPct).coerceAtLeast(0)
                     if (curr.isScreenOn) {
                         screenOnMs += dtMs
                         screenOnDropPct += pctDrop
+                        screenOnEnergyMwh += intervalMwh
                     } else {
                         screenOffMs += dtMs
                         screenOffDropPct += pctDrop
+                        screenOffEnergyMwh += intervalMwh
                     }
                 }
             }
@@ -103,15 +108,17 @@ object AggregationEngine {
         val screenOnAvgMw = if (screenOnCount > 0) screenOnPowerSum / screenOnCount else 0.0
         val screenOffAvgMw = if (screenOffCount > 0) screenOffPowerSum / screenOffCount else 0.0
 
-        // Compute %/hr from real battery % drops when duration >= 15 min, else derive from avg mW
+        // Require >= 1h and >= 3% drop before using integer battery % slope; otherwise derive from integrated energy/mW
         val nominalWh = (designCapacityMah * 3.85) / 1000.0
         val screenOnDrainRate = when {
-            screenOnHours >= 0.25 && screenOnDropPct > 0.0 -> screenOnDropPct / screenOnHours
+            screenOnHours >= 1.0 && screenOnDropPct >= 3.0 -> screenOnDropPct / screenOnHours
+            screenOnHours > 0.01 && nominalWh > 0.0 -> ((screenOnEnergyMwh / screenOnHours) / 1000.0) / nominalWh * 100.0
             screenOnAvgMw > 0.0 && nominalWh > 0.0 -> (screenOnAvgMw / 1000.0) / nominalWh * 100.0
             else -> 0.0
         }
         val screenOffDrainRate = when {
-            screenOffHours >= 0.25 && screenOffDropPct > 0.0 -> screenOffDropPct / screenOffHours
+            screenOffHours >= 1.0 && screenOffDropPct >= 3.0 -> screenOffDropPct / screenOffHours
+            screenOffHours > 0.01 && nominalWh > 0.0 -> ((screenOffEnergyMwh / screenOffHours) / 1000.0) / nominalWh * 100.0
             screenOffAvgMw > 0.0 && nominalWh > 0.0 -> (screenOffAvgMw / 1000.0) / nominalWh * 100.0
             else -> 0.0
         }

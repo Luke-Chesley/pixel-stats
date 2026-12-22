@@ -166,4 +166,74 @@ class PixelStatsUnitTest {
         assertEquals(2, mem.size)
         assertEquals(337.5, mem.first().memoryMb, 0.1)
     }
+
+    @Test
+    fun `parseBatteryStats survives blank lines and parses multi-profile UIDs`() {
+        val dump = """
+          Estimated power use (mAh):
+            Capacity: 4970, Computed drain: 40.0, actual drain: 40.0
+
+            Global
+            screen: 10.0 apps: 10.0
+
+            Per-app
+            Uid u0s1000: 8.0 ( cpu=5.0 )
+            Uid u0i9001: 2.5 ( cpu=2.5 )
+            Uid u10a250: 4.0 ( wifi=4.0 )
+
+          All wakeup reasons:
+            Wakeup reason foo: 10ms
+        """.trimIndent()
+
+        val parsed = DumpsysParsers.parseBatteryStats(dump)
+        assertEquals(3, parsed.appEntries.size)
+        assertEquals(1000, DumpsysParsers.parseAndroidUid("u0s1000"))
+        assertEquals(108_001, DumpsysParsers.parseAndroidUid("u0i9001"))
+        assertEquals(1_010_250, DumpsysParsers.parseAndroidUid("u10a250"))
+        assertEquals(20_005, DumpsysParsers.parseAndroidUid("u0sdk5"))
+        assertTrue(parsed.appEntries.any { it.uid == 1_010_250 && it.wifiMah == 4.0 })
+    }
+
+    @Test
+    fun `parsePsMemoryProcesses parses Toybox ps RSS and excludes kernel threads`() {
+        val psRaw = """
+              PID   RSS ARGS
+                2     0 [kthreadd]
+               45     0 [kworker/u16:1]
+             2145 348160 com.android.systemui
+             9102 102400 com.pixelstats.app --flag
+        """.trimIndent()
+
+        val procs = DumpsysParsers.parsePsMemoryProcesses(psRaw)
+        assertEquals(2, procs.size)
+        assertEquals("com.android.systemui", procs.first().name)
+        assertEquals(340.0, procs.first().memoryMb, 0.1)
+        assertEquals("com.pixelstats.app", procs.last().name)
+        assertEquals(100.0, procs.last().memoryMb, 0.1)
+    }
+
+    @Test
+    fun `DiagnosticCommand allowlist never invokes a shell interpreter`() {
+        val cmds = com.pixelstats.app.data.shizuku.DiagnosticCommand.entries
+        assertTrue(cmds.isNotEmpty())
+        cmds.forEach { cmd ->
+            assertEquals(cmd, com.pixelstats.app.data.shizuku.DiagnosticCommand.fromId(cmd.id))
+            assertFalse(cmd.argv.first().endsWith("/sh"))
+            assertFalse(cmd.argv.contains("-c"))
+        }
+    }
+
+    @Test
+    fun `aggregation engine avoids false 30pct per hr spikes on short low-power tick`() {
+        val t0 = 1_700_000_000_000L
+        val samples = listOf(
+            // 2-minute screen-off window at 400 mW where battery drops 1% due to integer rounding
+            TelemetrySampleEntity(1, t0, 75, 3850, 104_000, 400.0, 31.0, false, false, 3.0, 5800, 12000, 0, 0, 31.0, 33.0, 0),
+            TelemetrySampleEntity(2, t0 + 2 * 60_000L, 74, 3850, 104_000, 400.0, 31.0, false, false, 3.0, 5800, 12000, 0, 0, 31.0, 33.0, 0)
+        )
+        val agg = AggregationEngine.compute(TimeWindow.ONE_HOUR, samples)
+        // ~400 mW on 19.13 Wh battery is ~2.1%/h, NOT 30%/h
+        assertTrue("Expected realistic screen-off rate, got ${agg.screenOffDrainPctPerHr}", agg.screenOffDrainPctPerHr < 5.0)
+        assertTrue(agg.screenOffDrainPctPerHr > 1.0)
+    }
 }

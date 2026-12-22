@@ -14,19 +14,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.BatteryChargingFull
-import androidx.compose.material.icons.rounded.BatteryStd
-import androidx.compose.material.icons.rounded.Bluetooth
-import androidx.compose.material.icons.rounded.Bolt
-import androidx.compose.material.icons.rounded.DeviceThermostat
-import androidx.compose.material.icons.rounded.Memory
-import androidx.compose.material.icons.rounded.NetworkCheck
-import androidx.compose.material.icons.rounded.Shield
-import androidx.compose.material.icons.rounded.Speed
-import androidx.compose.material.icons.rounded.Storage
 import androidx.compose.material3.AssistChip
-import androidx.compose.material3.Button
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -45,6 +33,7 @@ import com.pixelstats.app.domain.TimeWindow
 import com.pixelstats.app.ui.components.MetricPill
 import com.pixelstats.app.ui.components.MiniBarChart
 import com.pixelstats.app.ui.components.PixelCard
+import com.pixelstats.app.ui.components.PixelIcons
 import com.pixelstats.app.ui.components.SectionHeader
 import com.pixelstats.app.ui.components.SparklineChart
 import com.pixelstats.app.ui.components.StackedSubsystemBar
@@ -120,7 +109,7 @@ fun OverviewScreen(
                             )
                             Text(
                                 text = TelemetryFormatters.formatWatts(snapshot.battery.powerMw, showSign = true),
-                                style = MaterialTheme.typography.displaySmall,
+                                style = MaterialTheme.typography.displaySmall.copy(fontFeatureSettings = "tnum"),
                                 fontWeight = FontWeight.Bold,
                                 color = MaterialTheme.colorScheme.onPrimaryContainer
                             )
@@ -129,9 +118,9 @@ fun OverviewScreen(
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Icon(
                                     imageVector = if (snapshot.battery.isCharging) {
-                                        Icons.Rounded.BatteryChargingFull
+                                        PixelIcons.BatteryChargingFull
                                     } else {
-                                        Icons.Rounded.BatteryStd
+                                        PixelIcons.BatteryStd
                                     },
                                     contentDescription = null,
                                     tint = MaterialTheme.colorScheme.onPrimaryContainer,
@@ -140,7 +129,7 @@ fun OverviewScreen(
                                 Spacer(Modifier.width(4.dp))
                                 Text(
                                     text = "${snapshot.battery.levelPct}%",
-                                    style = MaterialTheme.typography.headlineSmall,
+                                    style = MaterialTheme.typography.headlineSmall.copy(fontFeatureSettings = "tnum"),
                                     fontWeight = FontWeight.Bold,
                                     color = MaterialTheme.colorScheme.onPrimaryContainer
                                 )
@@ -269,7 +258,7 @@ fun OverviewScreen(
                 horizontalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 BentoModuleTile(
-                    icon = Icons.Rounded.Speed,
+                    icon = PixelIcons.Speed,
                     title = "CPU",
                     primaryValue = String.format(Locale.US, "%.0f%%", snapshot.cpuLoadPct),
                     secondaryValue = snapshot.cpuHeadroomPct?.let {
@@ -279,7 +268,7 @@ fun OverviewScreen(
                     modifier = Modifier.weight(1f)
                 )
                 BentoModuleTile(
-                    icon = Icons.Rounded.Memory,
+                    icon = PixelIcons.Memory,
                     title = "Memory",
                     primaryValue = String.format(Locale.US, "%.0f%%", snapshot.memory.pressurePct),
                     secondaryValue = String.format(
@@ -302,7 +291,7 @@ fun OverviewScreen(
                 horizontalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 BentoModuleTile(
-                    icon = Icons.Rounded.DeviceThermostat,
+                    icon = PixelIcons.DeviceThermostat,
                     title = "Thermals",
                     primaryValue = TelemetryFormatters.formatTemp(skinTemp),
                     secondaryValue = if (snapshot.thermalSensors.isNotEmpty()) {
@@ -314,7 +303,7 @@ fun OverviewScreen(
                     modifier = Modifier.weight(1f)
                 )
                 BentoModuleTile(
-                    icon = Icons.Rounded.NetworkCheck,
+                    icon = PixelIcons.NetworkCheck,
                     title = "Network",
                     primaryValue = TelemetryFormatters.formatSpeed(
                         snapshot.network.rxBytesPerSec + snapshot.network.txBytesPerSec
@@ -334,7 +323,7 @@ fun OverviewScreen(
                 horizontalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 BentoModuleTile(
-                    icon = Icons.Rounded.Storage,
+                    icon = PixelIcons.Storage,
                     title = "Storage",
                     primaryValue = String.format(Locale.US, "%.0f%%", snapshot.storage.usedPct),
                     secondaryValue = String.format(Locale.US, "%.0f GB free", snapshot.storage.freeGb),
@@ -342,7 +331,7 @@ fun OverviewScreen(
                     modifier = Modifier.weight(1f)
                 )
                 BentoModuleTile(
-                    icon = Icons.Rounded.Bluetooth,
+                    icon = PixelIcons.Bluetooth,
                     title = "Bluetooth",
                     primaryValue = "${snapshot.bluetoothDevices.count { it.connected }} linked",
                     secondaryValue = snapshot.bluetoothDevices.firstOrNull()?.let {
@@ -372,7 +361,7 @@ fun OverviewScreen(
                         modifier = Modifier.weight(1f)
                     ) {
                         Icon(
-                            imageVector = Icons.Rounded.Shield,
+                            imageVector = PixelIcons.Shield,
                             contentDescription = null,
                             tint = MaterialTheme.colorScheme.onSecondaryContainer
                         )
@@ -395,7 +384,7 @@ fun OverviewScreen(
                     }
                     Text(
                         text = self.selfBatteryMah?.let { TelemetryFormatters.formatMah(it) } ?: "Eco",
-                        style = MaterialTheme.typography.titleMedium,
+                        style = MaterialTheme.typography.titleMedium.copy(fontFeatureSettings = "tnum"),
                         fontWeight = FontWeight.Bold,
                         color = MaterialTheme.colorScheme.onSecondaryContainer
                     )
@@ -435,7 +424,7 @@ private fun BentoModuleTile(
             Spacer(Modifier.height(10.dp))
             Text(
                 text = primaryValue,
-                style = MaterialTheme.typography.headlineSmall,
+                style = MaterialTheme.typography.headlineSmall.copy(fontFeatureSettings = "tnum"),
                 fontWeight = FontWeight.Bold,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
@@ -458,36 +447,36 @@ fun ShizukuQuietBanner(
     onRequest: () -> Unit,
     onRetry: () -> Unit
 ) {
-    val (title, body, buttonText, action) = when (status) {
-        ShizukuStatus.NOT_INSTALLED -> Quad(
-            "Shizuku optional for deep telemetry",
-            "Live battery, ODPM rails, RAM, storage & network work now. Install a Shizuku manager for per-app drain, top processes & all 30+ thermal zones.",
-            "Re-check",
-            onRetry
+    val spec = when (status) {
+        ShizukuStatus.NOT_INSTALLED -> ShizukuBannerSpec(
+            title = "Shizuku optional for deep telemetry",
+            body = "Live battery, ODPM rails, RAM, storage & network work now. Install a Shizuku manager for per-app drain, top processes & all 30+ thermal zones.",
+            actionLabel = "Re-check",
+            onAction = onRetry
         )
-        ShizukuStatus.NOT_RUNNING -> Quad(
-            "Shizuku service is paused",
-            "Start Shizuku via Wireless Debugging to unlock per-app battery drain, top CPU/RAM apps, and full Pixel thermal HAL sensors.",
-            "Reconnect",
-            onRetry
+        ShizukuStatus.NOT_RUNNING -> ShizukuBannerSpec(
+            title = "Shizuku service is paused",
+            body = "Start Shizuku via Wireless Debugging to unlock per-app battery drain, top CPU/RAM apps, and full Pixel thermal HAL sensors.",
+            actionLabel = "Reconnect",
+            onAction = onRetry
         )
-        ShizukuStatus.PERMISSION_REQUIRED -> Quad(
-            "Authorize Shizuku access",
-            "Grant Pixel Stats read-only shell diagnostics permission in Shizuku.",
-            "Authorize",
-            onRequest
+        ShizukuStatus.PERMISSION_REQUIRED -> ShizukuBannerSpec(
+            title = "Authorize Shizuku access",
+            body = "Grant Pixel Stats read-only shell diagnostics permission in Shizuku.",
+            actionLabel = "Authorize",
+            onAction = onRequest
         )
-        ShizukuStatus.ANDROID17_BIND_TIMEOUT -> Quad(
-            "Android 17 Shizuku bind timeout",
-            "Official Shizuku 13.6.0 can hang on Android 17. Use an Android 17-compatible fork (e.g., thedjchi/Shizuku or Shizuku+) and tap Retry.",
-            "Retry",
-            onRetry
+        ShizukuStatus.ANDROID17_BIND_TIMEOUT -> ShizukuBannerSpec(
+            title = "Android 17 Shizuku bind timeout",
+            body = "Official Shizuku 13.6.0 can hang on Android 17. Use an Android 17-compatible fork (e.g., thedjchi/Shizuku or Shizuku+) and tap Retry.",
+            actionLabel = "Retry",
+            onAction = onRetry
         )
-        else -> Quad(
-            "Connecting to Shizuku…",
-            "Public ODPM rails and system counters are already live.",
-            "Retry",
-            onRetry
+        else -> ShizukuBannerSpec(
+            title = "Connecting to Shizuku…",
+            body = "Public ODPM rails and system counters are already live.",
+            actionLabel = "Retry",
+            onAction = onRetry
         )
     }
 
@@ -501,27 +490,32 @@ fun ShizukuQuietBanner(
             horizontalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Icon(
-                imageVector = Icons.Rounded.Bolt,
+                imageVector = PixelIcons.Bolt,
                 contentDescription = null,
                 tint = MaterialTheme.colorScheme.onTertiaryContainer
             )
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = title,
+                    text = spec.title,
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.SemiBold,
                     color = MaterialTheme.colorScheme.onTertiaryContainer
                 )
                 Spacer(Modifier.height(2.dp))
                 Text(
-                    text = body,
+                    text = spec.body,
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onTertiaryContainer.copy(alpha = 0.85f)
                 )
             }
-            AssistChip(onClick = action, label = { Text(buttonText) })
+            AssistChip(onClick = spec.onAction, label = { Text(spec.actionLabel) })
         }
     }
 }
 
-private data class Quad<A, B, C, D>(val a: A, val b: B, val c: C, val d: D)
+private data class ShizukuBannerSpec(
+    val title: String,
+    val body: String,
+    val actionLabel: String,
+    val onAction: () -> Unit
+)

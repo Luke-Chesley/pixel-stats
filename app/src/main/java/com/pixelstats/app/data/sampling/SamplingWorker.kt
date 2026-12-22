@@ -1,8 +1,7 @@
 package com.pixelstats.app.data.sampling
 
-import android.content.BroadcastReceiver
 import android.content.Context
-import android.content.Intent
+import android.os.PowerManager
 import androidx.glance.appwidget.updateAll
 import androidx.work.CoroutineWorker
 import androidx.work.ExistingPeriodicWorkPolicy
@@ -14,11 +13,13 @@ import com.pixelstats.app.domain.PollingProfile
 import com.pixelstats.app.widget.PixelStatsCompactWidget
 import com.pixelstats.app.widget.PixelStatsLargeWidget
 import com.pixelstats.app.widget.PixelStatsMediumWidget
+import kotlinx.coroutines.flow.first
 import java.util.concurrent.TimeUnit
 
 /**
  * Battery-friendly background telemetry collector using WorkManager.
- * Honors Doze, never holds long wakelocks, and refreshes all active home-screen widgets.
+ * Honors Doze, skips idle Ultra-Eco runs with no widgets, updates only placed widget
+ * size classes, and unbinds Shizuku immediately when the screen is off.
  */
 class SamplingWorker(
     appContext: Context,
@@ -28,14 +29,29 @@ class SamplingWorker(
     override suspend fun doWork(): Result {
         val app = applicationContext as? PixelStatsApp ?: return Result.success()
         return try {
+            val activeWidgets = app.repository.getAllActiveWidgetIds(forceRefresh = true)
+            val profile = app.preferences.pollingProfile.first()
+            val powerManager = applicationContext.getSystemService(Context.POWER_SERVICE) as PowerManager
+            val isInteractive = powerManager.isInteractive
+
+            if (profile == PollingProfile.ULTRA_ECO && !isInteractive && activeWidgets.isEmpty()) {
+                return Result.success()
+            }
+
             app.repository.collectSample(
                 forceDeepShizuku = false,
                 persistToDb = true,
                 isBackground = true
             )
-            PixelStatsCompactWidget().updateAll(applicationContext)
-            PixelStatsMediumWidget().updateAll(applicationContext)
-            PixelStatsLargeWidget().updateAll(applicationContext)
+
+            val activeClasses = activeWidgets.map { it.second }.toSet()
+            if ("compact" in activeClasses) PixelStatsCompactWidget().updateAll(applicationContext)
+            if ("medium" in activeClasses) PixelStatsMediumWidget().updateAll(applicationContext)
+            if ("large" in activeClasses) PixelStatsLargeWidget().updateAll(applicationContext)
+
+            if (!isInteractive) {
+                app.shizukuBridge.unbind()
+            }
             Result.success()
         } catch (_: Throwable) {
             Result.retry()
@@ -55,13 +71,5 @@ object SamplingScheduler {
             ExistingPeriodicWorkPolicy.UPDATE,
             request
         )
-    }
-}
-
-class BootReceiver : BroadcastReceiver() {
-    override fun onReceive(context: Context, intent: Intent) {
-        if (intent.action == Intent.ACTION_BOOT_COMPLETED) {
-            SamplingScheduler.schedule(context)
-        }
     }
 }

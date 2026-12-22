@@ -19,6 +19,13 @@ A **Material You / Pixel-native** system and power monitor for Google Pixel phon
   - Zero `INTERNET` permission — 100% local and private.
   - Adaptive `WorkManager` polling (7-day rolling Room history), pausing heavy Shizuku dumps when the screen is off.
 
+## Security & Efficiency
+
+- **No shell interpreter (`sh -c`):** Shizuku `UserService` executes only fixed-argv `DiagnosticCommand` enum IDs via `ProcessBuilder` with a hard 4-second subprocess timeout and child reaping.
+- **Binder caller verification:** Every `IShellService` call verifies `Binder.getCallingUid()` against `com.pixelstats.app` (and allows `destroy()` only from Shizuku/root or this app).
+- **Minimal attack surface:** Zero `INTERNET` permission, `android:allowBackup="false"`, unused permissions removed (`PACKAGE_USAGE_STATS`, `BLUETOOTH_CONNECT`), and widget ownership validated in `WidgetConfigActivity`.
+- **Battery & RAM discipline:** Auto-unbinds the Shizuku `uid 2000` process after 20s idle (or immediately when screen-off in background), replaces heavy `dumpsys meminfo` with Toybox `ps -A -o PID,RSS,ARGS`, caches hardware/DB reads, and drops `material-icons-extended` to keep the APK lean.
+
 ## Building
 
 Requires JDK 17+ and Android SDK 36 (`compileSdk = 36`, `minSdk = 35`):

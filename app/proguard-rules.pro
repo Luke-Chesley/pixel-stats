@@ -1,0 +1,3 @@
+-keep class com.pixelstats.app.IShellService** { *; }
+-keep class com.pixelstats.app.data.shizuku.ShellUserService { *; }
+-keep class rikka.shizuku.** { *; }

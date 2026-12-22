@@ -63,7 +63,7 @@ fun SelfAndSettingsScreen(
                 Column(modifier = Modifier.fillMaxWidth()) {
                     SectionHeader(
                         title = "Pixel Stats Self-Monitor",
-                        subtitle = "Tracks this app's own battery drain, CPU time, and polling footprint"
+                        subtitle = "App UID overhead only — Shizuku (uid 2000) and system services are billed separately by Android"
                     )
                     Spacer(Modifier.height(12.dp))
                     Row(
@@ -71,7 +71,7 @@ fun SelfAndSettingsScreen(
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         MetricPill(
-                            label = "Own Battery Drain",
+                            label = "Own Drain (% of app drain)",
                             value = self.selfBatteryMah?.let {
                                 "${TelemetryFormatters.formatMah(it)} (${
                                     String.format(Locale.US, "%.2f%%", self.selfBatterySharePct ?: 0.0)
@@ -81,8 +81,10 @@ fun SelfAndSettingsScreen(
                             containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.72f)
                         )
                         MetricPill(
-                            label = "App CPU Time",
-                            value = TelemetryFormatters.formatDurationMs(self.healthSnapshotCpuMs),
+                            label = "UID CPU / Process CPU",
+                            value = "${TelemetryFormatters.formatDurationMs(self.healthSnapshotCpuMs)} / ${
+                                TelemetryFormatters.formatDurationMs(self.elapsedCpuMs)
+                            }",
                             modifier = Modifier.weight(1f),
                             containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.72f)
                         )
@@ -99,7 +101,7 @@ fun SelfAndSettingsScreen(
                             containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.72f)
                         )
                         MetricPill(
-                            label = "Avg Poll Cost",
+                            label = "Avg Poll Cost (incl. DB)",
                             value = String.format(Locale.US, "%.0f ms", self.avgSampleDurationMs),
                             modifier = Modifier.weight(1f),
                             containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.72f)
@@ -208,18 +210,21 @@ fun SelfAndSettingsScreen(
                     }
                     Spacer(Modifier.height(8.dp))
                     Text(
-                        text = "Pixel Stats uses zero INTERNET permission and runs read-only diagnostics. On Android 17 (API 37), official Shizuku 13.6.0 can hang on service bind — community forks (e.g., thedjchi/Shizuku or Shizuku+) work cleanly.",
+                        text = "Pixel Stats uses zero INTERNET permission and runs fixed read-only diagnostics with stream filtering. Turning this off unbinds Shizuku immediately and clears cached privileged readings.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     Spacer(Modifier.height(10.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        if (snapshot.shizukuStatus == ShizukuStatus.PERMISSION_REQUIRED) {
+                        if (shizukuEnabled && snapshot.shizukuStatus == ShizukuStatus.PERMISSION_REQUIRED) {
                             Button(onClick = onRequestShizuku) {
                                 Text("Authorize Shizuku")
                             }
                         }
-                        OutlinedButton(onClick = onTestShizuku) {
+                        OutlinedButton(
+                            onClick = onTestShizuku,
+                            enabled = shizukuEnabled
+                        ) {
                             Text("Test Connection")
                         }
                     }

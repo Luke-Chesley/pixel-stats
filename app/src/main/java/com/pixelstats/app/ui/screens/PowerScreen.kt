@@ -62,7 +62,9 @@ fun PowerScreen(snapshot: LiveTelemetrySnapshot) {
                     ) {
                         MetricPill(
                             label = "Power",
-                            value = TelemetryFormatters.formatWatts(snapshot.battery.powerMw, showSign = true),
+                            value = if (snapshot.battery.currentAvailable) {
+                                TelemetryFormatters.formatWatts(snapshot.battery.powerMw, showSign = true)
+                            } else "—",
                             modifier = Modifier.weight(1f)
                         )
                         MetricPill(
@@ -72,7 +74,9 @@ fun PowerScreen(snapshot: LiveTelemetrySnapshot) {
                         )
                         MetricPill(
                             label = "Current",
-                            value = String.format(Locale.US, "%.0f mA", snapshot.battery.currentUa / 1000.0),
+                            value = if (snapshot.battery.currentAvailable) {
+                                String.format(Locale.US, "%.0f mA", snapshot.battery.currentUa / 1000.0)
+                            } else "—",
                             modifier = Modifier.weight(1f)
                         )
                     }
@@ -112,10 +116,16 @@ fun PowerScreen(snapshot: LiveTelemetrySnapshot) {
                     ) {
                         SectionHeader(
                             title = "ODPM Hardware Power Rails",
-                            subtitle = if (snapshot.rails.isNotEmpty()) {
-                                "${snapshot.rails.size} sensors • hardware updates every ~20-30s"
-                            } else {
-                                "Waiting for PowerMonitor readings…"
+                            subtitle = when {
+                                snapshot.railsWarmingUp ->
+                                    "${snapshot.rails.size} sensors • warming up (waiting for second timestamp)"
+                                snapshot.rails.isNotEmpty() -> buildString {
+                                    append("${snapshot.rails.size} sensors")
+                                    snapshot.railsIntervalSec?.let {
+                                        append(String.format(Locale.US, " • %.0fs measured delta", it))
+                                    } ?: append(" • hardware updates ~20-30s")
+                                }
+                                else -> "Waiting for PowerMonitor readings…"
                             },
                             modifier = Modifier.weight(1f)
                         )

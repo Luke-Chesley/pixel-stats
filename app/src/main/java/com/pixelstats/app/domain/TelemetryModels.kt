@@ -73,28 +73,50 @@ enum class PollingProfile(
     val label: String,
     val description: String,
     val backgroundIntervalMinutes: Long,
-    val pauseDeepPollsScreenOff: Boolean
+    val pauseDeepPollsScreenOff: Boolean,
+    val foregroundPollMs: Long,
+    val foregroundFastDiagMs: Long,
+    val foregroundHeavyDiagMs: Long
 ) {
+    FOREGROUND_ONLY(
+        id = "foreground_only",
+        label = "Foreground Only",
+        description = "Live polling only while app is open; zero background jobs",
+        backgroundIntervalMinutes = 0L,
+        pauseDeepPollsScreenOff = true,
+        foregroundPollMs = 2_500L,
+        foregroundFastDiagMs = 12_000L,
+        foregroundHeavyDiagMs = 60_000L
+    ),
     ULTRA_ECO(
         id = "ultra_eco",
         label = "Ultra Eco",
-        description = "15 min background, pauses Shizuku dumps when screen is off",
-        backgroundIntervalMinutes = 15L,
-        pauseDeepPollsScreenOff = true
+        description = "30 min background, pauses Shizuku dumps when screen is off",
+        backgroundIntervalMinutes = 30L,
+        pauseDeepPollsScreenOff = true,
+        foregroundPollMs = 5_000L,
+        foregroundFastDiagMs = 30_000L,
+        foregroundHeavyDiagMs = 120_000L
     ),
     BALANCED(
         id = "balanced",
         label = "Balanced (Recommended)",
         description = "15 min periodic + screen-on refresh, skips heavy dumps in Doze",
         backgroundIntervalMinutes = 15L,
-        pauseDeepPollsScreenOff = true
+        pauseDeepPollsScreenOff = true,
+        foregroundPollMs = 2_500L,
+        foregroundFastDiagMs = 12_000L,
+        foregroundHeavyDiagMs = 60_000L
     ),
     HIGH_RES(
         id = "high_res",
         label = "High Resolution",
         description = "15 min periodic + rapid live sampling while app is active",
         backgroundIntervalMinutes = 15L,
-        pauseDeepPollsScreenOff = false
+        pauseDeepPollsScreenOff = false,
+        foregroundPollMs = 1_500L,
+        foregroundFastDiagMs = 6_000L,
+        foregroundHeavyDiagMs = 30_000L
     );
 
     companion object {
@@ -117,23 +139,109 @@ data class WidgetConfig(
     val aggregation: WidgetAggregation = WidgetAggregation.LIVE,
     val surfaceStyle: WidgetSurfaceStyle = WidgetSurfaceStyle.DYNAMIC,
     val showScreenSplit: Boolean = true
-)
+) {
+    companion object {
+        fun supportedChartTypes(sizeClass: String, module: TelemetryModule): List<WidgetChartType> =
+            when (sizeClass) {
+                "medium" -> when (module) {
+                    TelemetryModule.STORAGE, TelemetryModule.BLUETOOTH -> listOf(WidgetChartType.STAT_GRID)
+                    TelemetryModule.APP_DRAIN -> listOf(WidgetChartType.BAR)
+                    TelemetryModule.POWER_RAILS -> listOf(WidgetChartType.RAIL_STACK)
+                    TelemetryModule.POWER -> listOf(
+                        WidgetChartType.SPARKLINE,
+                        WidgetChartType.BAR,
+                        WidgetChartType.RAIL_STACK
+                    )
+                    else -> listOf(WidgetChartType.SPARKLINE, WidgetChartType.BAR)
+                }
+                "large" -> when (module) {
+                    TelemetryModule.STORAGE, TelemetryModule.BLUETOOTH -> listOf(WidgetChartType.STAT_GRID)
+                    TelemetryModule.APP_DRAIN -> listOf(WidgetChartType.BAR)
+                    TelemetryModule.POWER_RAILS -> listOf(WidgetChartType.RAIL_STACK)
+                    else -> listOf(WidgetChartType.SPARKLINE, WidgetChartType.BAR)
+                }
+                else -> when (module) {
+                    TelemetryModule.STORAGE, TelemetryModule.BLUETOOTH -> listOf(
+                        WidgetChartType.GAUGE,
+                        WidgetChartType.STAT_GRID
+                    )
+                    TelemetryModule.APP_DRAIN -> listOf(
+                        WidgetChartType.BAR,
+                        WidgetChartType.GAUGE,
+                        WidgetChartType.STAT_GRID
+                    )
+                    TelemetryModule.POWER_RAILS -> listOf(
+                        WidgetChartType.RAIL_STACK,
+                        WidgetChartType.GAUGE,
+                        WidgetChartType.STAT_GRID
+                    )
+                    TelemetryModule.POWER -> listOf(
+                        WidgetChartType.SPARKLINE,
+                        WidgetChartType.BAR,
+                        WidgetChartType.GAUGE,
+                        WidgetChartType.RAIL_STACK,
+                        WidgetChartType.STAT_GRID
+                    )
+                    else -> listOf(
+                        WidgetChartType.SPARKLINE,
+                        WidgetChartType.BAR,
+                        WidgetChartType.GAUGE,
+                        WidgetChartType.STAT_GRID
+                    )
+                }
+            }
+
+        fun supportedAggregations(module: TelemetryModule): List<WidgetAggregation> = when (module) {
+            TelemetryModule.POWER -> listOf(
+                WidgetAggregation.LIVE,
+                WidgetAggregation.AVG,
+                WidgetAggregation.PEAK,
+                WidgetAggregation.TOTAL
+            )
+            TelemetryModule.BATTERY -> listOf(WidgetAggregation.LIVE, WidgetAggregation.TOTAL)
+            TelemetryModule.CPU, TelemetryModule.RAM, TelemetryModule.THERMALS -> listOf(
+                WidgetAggregation.LIVE,
+                WidgetAggregation.AVG,
+                WidgetAggregation.PEAK
+            )
+            TelemetryModule.POWER_RAILS,
+            TelemetryModule.APP_DRAIN,
+            TelemetryModule.NETWORK,
+            TelemetryModule.STORAGE,
+            TelemetryModule.BLUETOOTH,
+            TelemetryModule.SELF_MONITOR -> listOf(WidgetAggregation.LIVE)
+        }
+
+        fun supportsScreenSplit(sizeClass: String): Boolean =
+            sizeClass == "medium" || sizeClass == "large"
+
+        fun sanitize(config: WidgetConfig): WidgetConfig {
+            val validCharts = supportedChartTypes(config.sizeClass, config.primaryModule)
+            val validAggs = supportedAggregations(config.primaryModule)
+            val chart = if (config.chartType in validCharts) config.chartType else validCharts.first()
+            val agg = if (config.aggregation in validAggs) config.aggregation else validAggs.first()
+            val split = if (supportsScreenSplit(config.sizeClass)) config.showScreenSplit else false
+            return config.copy(chartType = chart, aggregation = agg, showScreenSplit = split)
+        }
+    }
+}
 
 enum class ShizukuStatus {
+    DISABLED,
     NOT_INSTALLED,
     NOT_RUNNING,
     PERMISSION_REQUIRED,
     CONNECTING,
     CONNECTED,
-    ANDROID17_BIND_TIMEOUT,
+    BIND_TIMEOUT,
     ERROR
 }
 
 data class BatterySnapshot(
     val levelPct: Int = 0,
     val voltageMv: Int = 0,
-    val currentUa: Long = 0L, // positive = discharging, negative = charging (normalized)
-    val powerMw: Double = 0.0, // positive = discharging, negative = charging
+    val currentUa: Long = 0L, // positive = net discharge, negative = net charge
+    val powerMw: Double = 0.0, // positive = net discharge, negative = net charge
     val tempC: Double = 0.0,
     val chargeCounterUah: Long = 0L,
     val designCapacityMah: Double = 4970.0,
@@ -141,7 +249,8 @@ data class BatterySnapshot(
     val chargeSource: String = "Battery",
     val healthLabel: String = "Good",
     val cycleCount: Int? = null,
-    val isScreenOn: Boolean = true
+    val isScreenOn: Boolean = true,
+    val currentAvailable: Boolean = true
 )
 
 data class PowerRailReading(
@@ -150,7 +259,8 @@ data class PowerRailReading(
     val subsystemGroup: String,
     val energyUws: Long,
     val powerMw: Double,
-    val isEstimatedConsumer: Boolean = false
+    val isEstimatedConsumer: Boolean = false,
+    val hasLiveDelta: Boolean = false
 )
 
 data class SubsystemPowerSlice(
@@ -180,7 +290,9 @@ data class GlobalPowerBreakdown(
     val actualDrainMah: Double = 0.0,
     val components: Map<String, Double> = emptyMap(),
     val screenOnComponents: Map<String, Double> = emptyMap(),
-    val screenOffComponents: Map<String, Double> = emptyMap()
+    val screenOffComponents: Map<String, Double> = emptyMap(),
+    val hasPowerSection: Boolean = false,
+    val isTruncated: Boolean = false
 )
 
 data class ThermalSensorReading(
@@ -278,7 +390,14 @@ data class AggregatedStats(
     val cpuSeriesPct: List<Float>,
     val ramSeriesPct: List<Float>,
     val netSeriesKbps: List<Float>,
-    val selfOverheadSeriesMs: List<Float>
+    val selfOverheadSeriesMs: List<Float>,
+    val peakCpuPct: Double = 0.0,
+    val peakRamPct: Double = 0.0,
+    val coveredMinutes: Double = 0.0,
+    val transitionMinutes: Double = 0.0,
+    val gapMinutes: Double = 0.0,
+    val overallDrainPctPerHr: Double = 0.0,
+    val isFallbackSinceCharge: Boolean = false
 )
 
 data class LiveTelemetrySnapshot(
@@ -286,7 +405,7 @@ data class LiveTelemetrySnapshot(
     val deviceModel: String = android.os.Build.MODEL,
     val androidRelease: String = android.os.Build.VERSION.RELEASE,
     val sdkInt: Int = android.os.Build.VERSION.SDK_INT,
-    val shizukuStatus: ShizukuStatus = ShizukuStatus.NOT_RUNNING,
+    val shizukuStatus: ShizukuStatus = ShizukuStatus.DISABLED,
     val battery: BatterySnapshot = BatterySnapshot(),
     val rails: List<PowerRailReading> = emptyList(),
     val subsystemSlices: List<SubsystemPowerSlice> = emptyList(),
@@ -305,5 +424,8 @@ data class LiveTelemetrySnapshot(
     val thermalSensors: List<ThermalSensorReading> = emptyList(),
     val coolingDevices: List<CoolingDeviceReading> = emptyList(),
     val bluetoothDevices: List<BluetoothDeviceBattery> = emptyList(),
-    val selfMonitor: SelfMonitorSnapshot = SelfMonitorSnapshot()
+    val selfMonitor: SelfMonitorSnapshot = SelfMonitorSnapshot(),
+    val railsWarmingUp: Boolean = false,
+    val railsIntervalSec: Double? = null,
+    val measuredCpuLoadPct: Double? = null
 )

@@ -267,13 +267,13 @@ fun MiniBarChart(
     val trackColor = MaterialTheme.colorScheme.surfaceContainerHigh
     Canvas(modifier = modifier) {
         if (values.isEmpty()) return@Canvas
-        val maxVal = (values.maxOrNull() ?: 1f).coerceAtLeast(0.001f)
-        val count = values.size.coerceAtMost(24)
-        val trimmed = values.takeLast(count)
+        val resampled = com.pixelstats.app.domain.AggregationEngine.downsample(values, 24)
+        val maxVal = (resampled.maxOrNull() ?: 1f).coerceAtLeast(0.001f)
+        val count = resampled.size
         val gap = 4.dp.toPx()
         val barW = ((size.width - gap * (count - 1)) / count).coerceAtLeast(3f)
 
-        trimmed.forEachIndexed { idx, v ->
+        resampled.forEachIndexed { idx, v ->
             val x = idx * (barW + gap)
             val ratio = (v / maxVal).coerceIn(0.06f, 1f)
             val barH = size.height * ratio

@@ -21,10 +21,11 @@ A **Material You / Pixel-native** system and power monitor for Google Pixel phon
 
 ## Security & Efficiency
 
-- **No shell interpreter (`sh -c`):** Shizuku `UserService` executes only fixed-argv `DiagnosticCommand` enum IDs via `ProcessBuilder` with a hard 4-second subprocess timeout and child reaping.
-- **Binder caller verification:** Every `IShellService` call verifies `Binder.getCallingUid()` against `com.pixelstats.app` (and allows `destroy()` only from Shizuku/root or this app).
-- **Minimal attack surface:** Zero `INTERNET` permission, `android:allowBackup="false"`, unused permissions removed (`PACKAGE_USAGE_STATS`, `BLUETOOTH_CONNECT`), and widget ownership validated in `WidgetConfigActivity`.
-- **Battery & RAM discipline:** Auto-unbinds the Shizuku `uid 2000` process after 20s idle (or immediately when screen-off in background), replaces heavy `dumpsys meminfo` with Toybox `ps -A -o PID,RSS,ARGS`, caches hardware/DB reads, and drops `material-icons-extended` to keep the APK lean.
+- **No shell interpreter (`sh -c`):** Shizuku `UserService` executes only fixed-argv `DiagnosticCommand` enum IDs via `ProcessBuilder` with a hard 4-second subprocess timeout, one persistent daemon reader executor, and child reaping.
+- **Fail-closed Binder caller verification:** Every `IShellService` call verifies `Binder.getCallingUid()` against `com.pixelstats.app` (both with `Context` and via fixed-argv `cmd package list packages -U --user <id>` fallback, failing closed if identity cannot be established), and `destroy()` permits only Shizuku/root or this app.
+- **In-service stream filtering:** `batterystats` is filtered down to the `Estimated power use (mAh):` block and `ps` omits CLI arguments and kernel threads inside the shell process before crossing Binder, explicitly marking truncation.
+- **Minimal attack surface & schema safety:** Zero `INTERNET` permission, `android:allowBackup="false"`, redundant `RECEIVE_BOOT_COMPLETED` removed, unused permissions removed (`PACKAGE_USAGE_STATS`, `BLUETOOTH_CONNECT`), explicit `<queries>` for Shizuku managers, explicit Room `MIGRATION_1_2` with exported schemas, and Gradle 8.13 wrapper pinned with `distributionSha256Sum`. (The three `GlanceAppWidgetReceiver` entries remain `android:exported="true"` as required by Android's `AppWidgetService`.)
+- **Demand-driven battery discipline:** Foreground polling scales by profile (`Foreground Only`, `Ultra Eco`, `Balanced`, `High Resolution`), diagnostics run only for the active tab or placed widget modules, `updatePeriodMillis="0"` leaves periodic scheduling solely to WorkManager, `collectSampleIfStale` checks monotonic age under lock, and Shizuku auto-unbinds after 20s idle or immediately on disable/screen-off.
 
 ## Building
 

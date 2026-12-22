@@ -8,6 +8,7 @@ import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RectF
 import android.graphics.Shader
+import com.pixelstats.app.domain.AggregationEngine
 import com.pixelstats.app.domain.SubsystemPowerSlice
 import com.pixelstats.app.ui.components.subsystemColorArgb
 
@@ -16,6 +17,32 @@ import com.pixelstats.app.ui.components.subsystemColorArgb
  * (Sparkline, Rounded Bars, Radial Gauge, and Stacked ODPM Rail Breakdown).
  */
 object WidgetChartRenderer {
+
+    internal fun prepareBarSeries(values: List<Float>, maxBars: Int = 14): List<Float> {
+        if (values.isEmpty()) return emptyList()
+        return AggregationEngine.downsample(values, maxBars)
+    }
+
+    private fun drawNoHistory(canvas: Canvas, w: Float, h: Float, trackColor: Int) {
+        val basePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = trackColor
+            strokeWidth = 3f
+            strokeCap = Paint.Cap.ROUND
+        }
+        canvas.drawLine(10f, h * 0.72f, w - 10f, h * 0.72f, basePaint)
+        val textColor = Color.argb(
+            maxOf(Color.alpha(trackColor), 160),
+            Color.red(trackColor),
+            Color.green(trackColor),
+            Color.blue(trackColor)
+        )
+        val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = textColor
+            textSize = (h * 0.24f).coerceIn(14f, 22f)
+            textAlign = Paint.Align.CENTER
+        }
+        canvas.drawText("No history", w / 2f, h * 0.56f, textPaint)
+    }
 
     fun renderSparkline(
         values: List<Float>,
@@ -30,12 +57,7 @@ object WidgetChartRenderer {
         val h = bmp.height.toFloat()
 
         if (values.size < 2) {
-            val basePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = trackColor
-                strokeWidth = 4f
-                strokeCap = Paint.Cap.ROUND
-            }
-            canvas.drawLine(8f, h * 0.65f, w - 8f, h * 0.65f, basePaint)
+            drawNoHistory(canvas, w, h, trackColor)
             return bmp
         }
 
@@ -115,16 +137,20 @@ object WidgetChartRenderer {
         val w = bmp.width.toFloat()
         val h = bmp.height.toFloat()
 
-        val trimmed = if (values.isEmpty()) listOf(0.25f, 0.35f, 0.3f, 0.45f, 0.4f, 0.5f) else values.takeLast(14)
-        val maxVal = (trimmed.maxOrNull() ?: 1f).coerceAtLeast(0.001f)
+        val series = prepareBarSeries(values, maxBars = 14)
+        if (series.isEmpty()) {
+            drawNoHistory(canvas, w, h, trackColor)
+            return bmp
+        }
+        val maxVal = (series.maxOrNull() ?: 1f).coerceAtLeast(0.001f)
         val gap = 8f
-        val barW = ((w - gap * (trimmed.size - 1)) / trimmed.size).coerceAtLeast(6f)
+        val barW = ((w - gap * (series.size - 1)) / series.size).coerceAtLeast(6f)
         val radius = barW / 2f
 
         val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = trackColor }
         val fgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = barColor }
 
-        trimmed.forEachIndexed { idx, v ->
+        series.forEachIndexed { idx, v ->
             val left = idx * (barW + gap)
             val right = left + barW
             val ratio = (v / maxVal).coerceIn(0.08f, 1f)

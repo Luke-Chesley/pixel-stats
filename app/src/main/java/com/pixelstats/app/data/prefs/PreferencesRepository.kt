@@ -65,8 +65,19 @@ class PreferencesRepository(private val context: Context) {
         }
     }
 
-    suspend fun getWidgetConfig(appWidgetId: Int, defaultSizeClass: String = "compact"): WidgetConfig {
-        val prefs = context.pixelStatsDataStore.data.first()
+    fun observeWidgetConfig(appWidgetId: Int, defaultSizeClass: String = "compact"): Flow<WidgetConfig> =
+        context.pixelStatsDataStore.data.map { prefs ->
+            decodeWidgetConfig(prefs, appWidgetId, defaultSizeClass)
+        }
+
+    suspend fun getWidgetConfig(appWidgetId: Int, defaultSizeClass: String = "compact"): WidgetConfig =
+        decodeWidgetConfig(context.pixelStatsDataStore.data.first(), appWidgetId, defaultSizeClass)
+
+    private fun decodeWidgetConfig(
+        prefs: Preferences,
+        appWidgetId: Int,
+        defaultSizeClass: String
+    ): WidgetConfig {
         val secondaryRaw = prefs[widgetKey(appWidgetId, "secondary")]
         val secondaryList = secondaryRaw
             ?.split(',')
@@ -78,16 +89,18 @@ class PreferencesRepository(private val context: Context) {
         val windowName = prefs[widgetKey(appWidgetId, "window")]
         val window = TimeWindow.entries.firstOrNull { it.name == windowName } ?: TimeWindow.ONE_HOUR
 
-        return WidgetConfig(
-            appWidgetId = appWidgetId,
-            sizeClass = prefs[widgetKey(appWidgetId, "size")] ?: defaultSizeClass,
-            primaryModule = TelemetryModule.fromId(prefs[widgetKey(appWidgetId, "primary")]),
-            secondaryModules = secondaryList,
-            chartType = WidgetChartType.fromId(prefs[widgetKey(appWidgetId, "chart")]),
-            timeWindow = window,
-            aggregation = WidgetAggregation.fromId(prefs[widgetKey(appWidgetId, "agg")]),
-            surfaceStyle = WidgetSurfaceStyle.fromId(prefs[widgetKey(appWidgetId, "surface")]),
-            showScreenSplit = prefs[widgetBoolKey(appWidgetId, "screen_split")] ?: true
+        return WidgetConfig.sanitize(
+            WidgetConfig(
+                appWidgetId = appWidgetId,
+                sizeClass = prefs[widgetKey(appWidgetId, "size")] ?: defaultSizeClass,
+                primaryModule = TelemetryModule.fromId(prefs[widgetKey(appWidgetId, "primary")]),
+                secondaryModules = secondaryList,
+                chartType = WidgetChartType.fromId(prefs[widgetKey(appWidgetId, "chart")]),
+                timeWindow = window,
+                aggregation = WidgetAggregation.fromId(prefs[widgetKey(appWidgetId, "agg")]),
+                surfaceStyle = WidgetSurfaceStyle.fromId(prefs[widgetKey(appWidgetId, "surface")]),
+                showScreenSplit = prefs[widgetBoolKey(appWidgetId, "screen_split")] ?: true
+            )
         )
     }
 

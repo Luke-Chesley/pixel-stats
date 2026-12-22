@@ -139,31 +139,59 @@ object PixelHardwareCatalog {
         "thermal-uclamp-6" to "CPU6 Uclamp"
     )
 
-    fun resolveRail(rawName: String): RailMeta {
-        // PowerMonitor API sometimes prefixes rails with "[ODPM] " or "POWER_RAIL_" or appends "(subsystem)"
-        val cleaned = rawName
+    private val bracketedChannelRegex = Regex("""^\[([^\]]+)\](?::(.*))?$""")
+
+    internal fun normalizeRailChannel(rawName: String): Pair<String, String> {
+        val stripped = rawName
+            .trim()
             .removePrefix("[ODPM] ")
             .removePrefix("POWER_RAIL_")
-            .substringBefore(" (")
             .trim()
-        knownRails[cleaned]?.let { return it }
+        bracketedChannelRegex.matchEntire(stripped)?.let { m ->
+            val channel = m.groupValues[1].trim()
+            val subsystemHint = m.groupValues[2].trim()
+            return channel to subsystemHint
+        }
+        val colonIdx = stripped.indexOf(':')
+        if (colonIdx > 0) {
+            return stripped.substring(0, colonIdx).trim() to stripped.substring(colonIdx + 1).trim()
+        }
+        val parenIdx = stripped.indexOf(" (")
+        if (parenIdx > 0) {
+            val channel = stripped.substring(0, parenIdx).trim()
+            val hint = stripped.substring(parenIdx + 2).removeSuffix(")").trim()
+            return channel to hint
+        }
+        return stripped to ""
+    }
+
+    fun resolveRail(rawName: String): RailMeta {
+        val (channel, subsystemHint) = normalizeRailChannel(rawName)
+        knownRails[channel]?.let { return it }
+        knownRails[channel.uppercase()]?.let { return it }
         knownRails[rawName.trim()]?.let { return it }
 
-        val upper = cleaned.uppercase()
+        val upperChannel = channel.uppercase()
+        val upperHint = subsystemHint.uppercase()
         return when {
-            upper == "VSYS_ALL" || upper.contains("BATTERY") -> RailMeta(cleaned, "Total Bus", isTotalBus = true)
-            upper.contains("CPU") || upper.contains("DSU") -> RailMeta(prettify(cleaned), "CPU")
-            upper.contains("GPU") -> RailMeta(prettify(cleaned), "GPU")
-            upper.contains("TPU") || upper.contains("AUR") || upper.contains("NPU") -> RailMeta(prettify(cleaned), "TPU / AI")
-            upper.contains("DISP") || upper.contains("OLED") -> RailMeta(prettify(cleaned), "Display")
-            upper.contains("MODEM") || upper.contains("RFFE") || upper.contains("CELL") -> RailMeta(prettify(cleaned), "Modem")
-            upper.contains("WLAN") || upper.contains("WIFI") || upper.contains("BT") -> RailMeta(prettify(cleaned), "Wi-Fi & BT")
-            upper.contains("MEM") || upper.contains("DDR") || upper.contains("GMC") -> RailMeta(prettify(cleaned), "Memory")
-            upper.contains("UFS") -> RailMeta(prettify(cleaned), "Storage")
-            upper.contains("CAM") -> RailMeta(prettify(cleaned), "Camera")
-            upper.contains("MM") || upper.contains("VIDEO") -> RailMeta(prettify(cleaned), "Media")
-            upper.contains("SPKR") || upper.contains("AUDIO") -> RailMeta(prettify(cleaned), "Audio")
-            else -> RailMeta(prettify(cleaned), "SoC & Infra")
+            upperChannel == "VSYS_ALL" || upperChannel == "VSYS_PWR" || upperHint == "BATTERY" ->
+                RailMeta(channel, "Total Bus", isTotalBus = true)
+            upperChannel.contains("CPU") || upperChannel.contains("DSU") -> RailMeta(prettify(channel), "CPU")
+            upperChannel.contains("GPU") -> RailMeta(prettify(channel), "GPU")
+            upperChannel.contains("TPU") || upperChannel.contains("AUR") || upperChannel.contains("NPU") ->
+                RailMeta(prettify(channel), "TPU / AI")
+            upperChannel.contains("DISP") || upperChannel.contains("OLED") -> RailMeta(prettify(channel), "Display")
+            upperChannel.contains("MODEM") || upperChannel.contains("RFFE") || upperChannel.contains("CELL") ->
+                RailMeta(prettify(channel), "Modem")
+            upperChannel.contains("WLAN") || upperChannel.contains("WIFI") || upperChannel.contains("BT") ->
+                RailMeta(prettify(channel), "Wi-Fi & BT")
+            upperChannel.contains("MEM") || upperChannel.contains("DDR") || upperChannel.contains("GMC") ->
+                RailMeta(prettify(channel), "Memory")
+            upperChannel.contains("UFS") -> RailMeta(prettify(channel), "Storage")
+            upperChannel.contains("CAM") -> RailMeta(prettify(channel), "Camera")
+            upperChannel.contains("MM") || upperChannel.contains("VIDEO") -> RailMeta(prettify(channel), "Media")
+            upperChannel.contains("SPKR") || upperChannel.contains("AUDIO") -> RailMeta(prettify(channel), "Audio")
+            else -> RailMeta(prettify(channel), "SoC & Infra")
         }
     }
 

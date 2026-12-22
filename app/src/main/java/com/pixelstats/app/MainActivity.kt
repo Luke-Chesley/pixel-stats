@@ -45,24 +45,57 @@ import com.pixelstats.app.ui.screens.SystemScreen
 import com.pixelstats.app.ui.theme.PixelStatsTheme
 import com.pixelstats.app.ui.widgetconfig.WidgetConfigActivity
 
-private data class TabNavEvent(val tab: Int, val seq: Long)
+internal data class TabNavEvent(val tab: Int, val seq: Long)
+
+internal class TabNavigationTracker(
+    initialTab: Int = 0,
+    initialSeq: Long = 0L
+) {
+    var currentEvent: TabNavEvent = TabNavEvent(initialTab.coerceIn(0, 3), initialSeq)
+        private set
+
+    fun onInitialCreate(requestedTab: Int?): TabNavEvent {
+        if (requestedTab != null && requestedTab in 0..3) {
+            currentEvent = TabNavEvent(requestedTab, currentEvent.seq + 1L)
+        }
+        return currentEvent
+    }
+
+    fun onNewIntentTab(requestedTab: Int?): TabNavEvent {
+        if (requestedTab != null && requestedTab in 0..3) {
+            currentEvent = TabNavEvent(requestedTab, currentEvent.seq + 1L)
+        }
+        return currentEvent
+    }
+
+    fun shouldApply(event: TabNavEvent, handledSeq: Long): Boolean = event.seq > handledSeq
+}
 
 class MainActivity : ComponentActivity() {
 
     companion object {
         const val EXTRA_TARGET_TAB = "extra_target_tab"
+        private const val STATE_NAV_TAB = "state_nav_tab"
+        private const val STATE_NAV_SEQ = "state_nav_seq"
     }
 
     private val viewModel: DashboardViewModel by viewModels()
-    private var navSeq = 0L
+    private var navTracker = TabNavigationTracker()
     private var navEvent by mutableStateOf(TabNavEvent(0, 0L))
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        val startTab = intent?.getIntExtra(EXTRA_TARGET_TAB, 0)?.coerceIn(0, 3) ?: 0
-        if (savedInstanceState == null) {
-            navEvent = TabNavEvent(startTab, ++navSeq)
+        if (savedInstanceState != null) {
+            val savedTab = savedInstanceState.getInt(STATE_NAV_TAB, 0)
+            val savedSeq = savedInstanceState.getLong(STATE_NAV_SEQ, 0L)
+            navTracker = TabNavigationTracker(savedTab, savedSeq)
+            navEvent = navTracker.currentEvent
+        } else {
+            val requested = if (intent?.hasExtra(EXTRA_TARGET_TAB) == true) {
+                intent.getIntExtra(EXTRA_TARGET_TAB, -1).also { intent.removeExtra(EXTRA_TARGET_TAB) }
+            } else null
+            navEvent = navTracker.onInitialCreate(requested)
         }
 
         setContent {
@@ -75,12 +108,19 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putInt(STATE_NAV_TAB, navTracker.currentEvent.tab)
+        outState.putLong(STATE_NAV_SEQ, navTracker.currentEvent.seq)
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        val requested = intent.getIntExtra(EXTRA_TARGET_TAB, -1)
-        if (requested in 0..3) {
-            navEvent = TabNavEvent(requested, ++navSeq)
+        if (intent.hasExtra(EXTRA_TARGET_TAB)) {
+            val requested = intent.getIntExtra(EXTRA_TARGET_TAB, -1)
+            intent.removeExtra(EXTRA_TARGET_TAB)
+            navEvent = navTracker.onNewIntentTab(requested)
         }
     }
 }
@@ -124,10 +164,14 @@ private fun PixelStatsRoot(
     var handledSeq by rememberSaveable { mutableLongStateOf(navEvent.seq) }
 
     LaunchedEffect(navEvent.seq) {
-        if (navEvent.seq != handledSeq) {
+        if (navEvent.seq > handledSeq) {
             currentTab = navEvent.tab
             handledSeq = navEvent.seq
         }
+    }
+
+    LaunchedEffect(currentTab) {
+        viewModel.setActiveTab(currentTab)
     }
 
     val tabs = remember {

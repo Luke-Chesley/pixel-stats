@@ -5,10 +5,17 @@
     <!-- Purely local system telemetry: NO INTERNET permission requested -->
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <!-- Used solely to map batterystats UIDs to installed app labels on-device -->
     <uses-permission
         android:name="android.permission.QUERY_ALL_PACKAGES"
         tools:ignore="QueryAllPackagesPermission" />
-    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+
+    <queries>
+        <package android:name="moe.shizuku.privileged.api" />
+        <package android:name="af.shizuku.plus.api" />
+        <package android:name="io.github.vvb2060.shizuku" />
+        <package android:name="moe.shizuku.plus" />
+    </queries>
 
     <application
         android:name=".PixelStatsApp"

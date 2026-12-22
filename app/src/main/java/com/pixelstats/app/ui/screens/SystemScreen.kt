@@ -56,8 +56,8 @@ fun SystemScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         RadialGauge(
-                            progress = (snapshot.cpuLoadPct / 100.0).toFloat(),
-                            centerLabel = String.format(Locale.US, "%.0f%%", snapshot.cpuLoadPct),
+                            progress = ((snapshot.measuredCpuLoadPct ?: 0.0) / 100.0).toFloat(),
+                            centerLabel = snapshot.measuredCpuLoadPct?.let { String.format(Locale.US, "%.0f%%", it) } ?: "—",
                             subLabel = "CPU Load"
                         )
                         RadialGauge(

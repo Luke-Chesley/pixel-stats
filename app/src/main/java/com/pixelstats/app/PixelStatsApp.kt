@@ -6,6 +6,11 @@ import com.pixelstats.app.data.db.PixelStatsDatabase
 import com.pixelstats.app.data.prefs.PreferencesRepository
 import com.pixelstats.app.data.sampling.SamplingScheduler
 import com.pixelstats.app.data.shizuku.ShizukuBridge
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 
 class PixelStatsApp : Application() {
 
@@ -18,6 +23,8 @@ class PixelStatsApp : Application() {
     lateinit var repository: TelemetryRepository
         private set
 
+    private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
     override fun onCreate() {
         super.onCreate()
         database = PixelStatsDatabase.getInstance(this)
@@ -29,6 +36,10 @@ class PixelStatsApp : Application() {
             prefs = preferences,
             shizuku = shizukuBridge
         )
-        SamplingScheduler.schedule(this)
+        appScope.launch {
+            val savedProfile = runCatching { preferences.pollingProfile.first() }.getOrNull()
+                ?: com.pixelstats.app.domain.PollingProfile.BALANCED
+            SamplingScheduler.schedule(this@PixelStatsApp, savedProfile)
+        }
     }
 }

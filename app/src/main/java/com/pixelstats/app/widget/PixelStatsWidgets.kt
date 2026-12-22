@@ -6,6 +6,12 @@ import android.graphics.Bitmap
 import android.graphics.Color
 import android.net.Uri
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.glance.GlanceId
@@ -51,56 +57,84 @@ abstract class BasePixelStatsWidget(private val defaultSizeClass: String) : Glan
     override suspend fun provideGlance(context: Context, id: GlanceId) {
         val app = context.applicationContext as PixelStatsApp
         val appWidgetId = GlanceAppWidgetManager(context).getAppWidgetId(id)
-        val config = app.preferences.getWidgetConfig(appWidgetId, defaultSizeClass)
-
-        val snapshot = app.repository.collectSampleIfStale(
+        val initialConfig = app.preferences.getWidgetConfig(appWidgetId, defaultSizeClass)
+        val initialSnapshot = app.repository.collectSampleIfStale(
             maxAgeMs = 20_000L,
             isBackground = true
         )
-        val agg = app.repository.getAggregatedStats(config.timeWindow, maxPoints = 20)
-        val bound = WidgetDataBinder.bind(config, snapshot, agg)
+        val initialAgg = app.repository.getAggregatedStats(initialConfig.timeWindow, maxPoints = 20)
+        val configFlow = app.preferences.observeWidgetConfig(appWidgetId, defaultSizeClass)
 
         val isDark = (context.resources.configuration.uiMode and
             android.content.res.Configuration.UI_MODE_NIGHT_MASK) ==
             android.content.res.Configuration.UI_MODE_NIGHT_YES
-
-        // Pre-render Bitmaps once outside provideContent so Glance recompositions never allocate
         val accentColor = resolveDynamicAccent(context, isDark)
         val trackColor = if (isDark) Color.argb(65, 255, 255, 255) else Color.argb(40, 0, 0, 0)
 
-        val mainChartBitmap: Bitmap? = when (defaultSizeClass) {
-            "medium" -> when (config.chartType) {
-                WidgetChartType.BAR -> WidgetChartRenderer.renderBars(bound.series, 300, 80, accentColor, trackColor)
-                WidgetChartType.RAIL_STACK -> WidgetChartRenderer.renderStackedRails(snapshot.subsystemSlices, 300, 28, trackColor)
-                else -> WidgetChartRenderer.renderSparkline(bound.series, 300, 80, accentColor, trackColor)
-            }
-            "large" -> when (config.chartType) {
-                WidgetChartType.BAR -> WidgetChartRenderer.renderBars(bound.series, 420, 120, accentColor, trackColor)
-                else -> WidgetChartRenderer.renderSparkline(bound.series, 420, 120, accentColor, trackColor)
-            }
-            else -> when (config.chartType) {
-                WidgetChartType.GAUGE -> WidgetChartRenderer.renderGauge(bound.gaugeProgress, 180, accentColor, trackColor)
-                WidgetChartType.BAR -> WidgetChartRenderer.renderBars(bound.series, 260, 88, accentColor, trackColor)
-                WidgetChartType.RAIL_STACK -> WidgetChartRenderer.renderStackedRails(snapshot.subsystemSlices, 260, 32, trackColor)
-                WidgetChartType.STAT_GRID -> null
-                WidgetChartType.SPARKLINE -> WidgetChartRenderer.renderSparkline(bound.series, 260, 88, accentColor, trackColor)
-            }
-        }
-
-        val railsBitmap: Bitmap? = if (defaultSizeClass == "large" && snapshot.subsystemSlices.isNotEmpty()) {
-            WidgetChartRenderer.renderStackedRails(snapshot.subsystemSlices, 420, 26, trackColor)
-        } else {
-            null
-        }
-
-        // Distinct data URI per widget/tab prevents PendingIntent filterEquals collisions
-        val openAppIntent = Intent(context, MainActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
-            data = Uri.parse("pixelstats://widget/$appWidgetId/tab/${config.primaryModule.targetTab}")
-            putExtra(MainActivity.EXTRA_TARGET_TAB, config.primaryModule.targetTab)
-        }
-
         provideContent {
+            // Use runtime collectAsState (not collectAsStateWithLifecycle) since Glance has no LifecycleOwner
+            val config by configFlow.collectAsState(initial = initialConfig)
+            val snapshot by app.repository.liveSnapshot.collectAsState(initial = initialSnapshot)
+            var agg by remember { mutableStateOf(initialAgg) }
+
+            LaunchedEffect(config.timeWindow, snapshot.timestampMs) {
+                agg = runCatching {
+                    app.repository.getAggregatedStats(config.timeWindow, maxPoints = 20)
+                }.getOrDefault(agg)
+            }
+
+            val bound = remember(config, snapshot, agg) {
+                WidgetDataBinder.bind(config, snapshot, agg)
+            }
+
+            val mainChartBitmap: Bitmap? = remember(
+                defaultSizeClass,
+                config.chartType,
+                bound.series,
+                bound.gaugeProgress,
+                snapshot.subsystemSlices,
+                accentColor,
+                trackColor
+            ) {
+                when (defaultSizeClass) {
+                    "medium" -> when (config.chartType) {
+                        WidgetChartType.BAR -> WidgetChartRenderer.renderBars(bound.series, 300, 80, accentColor, trackColor)
+                        WidgetChartType.RAIL_STACK -> WidgetChartRenderer.renderStackedRails(snapshot.subsystemSlices, 300, 28, trackColor)
+                        WidgetChartType.STAT_GRID -> null
+                        else -> WidgetChartRenderer.renderSparkline(bound.series, 300, 80, accentColor, trackColor)
+                    }
+                    "large" -> when (config.chartType) {
+                        WidgetChartType.BAR -> WidgetChartRenderer.renderBars(bound.series, 420, 120, accentColor, trackColor)
+                        WidgetChartType.STAT_GRID, WidgetChartType.RAIL_STACK -> null
+                        else -> WidgetChartRenderer.renderSparkline(bound.series, 420, 120, accentColor, trackColor)
+                    }
+                    else -> when (config.chartType) {
+                        WidgetChartType.GAUGE -> WidgetChartRenderer.renderGauge(bound.gaugeProgress, 180, accentColor, trackColor)
+                        WidgetChartType.BAR -> WidgetChartRenderer.renderBars(bound.series, 260, 88, accentColor, trackColor)
+                        WidgetChartType.RAIL_STACK -> WidgetChartRenderer.renderStackedRails(snapshot.subsystemSlices, 260, 32, trackColor)
+                        WidgetChartType.STAT_GRID -> null
+                        WidgetChartType.SPARKLINE -> WidgetChartRenderer.renderSparkline(bound.series, 260, 88, accentColor, trackColor)
+                    }
+                }
+            }
+
+            val railsBitmap: Bitmap? = remember(defaultSizeClass, snapshot.subsystemSlices, trackColor) {
+                if (defaultSizeClass == "large" && snapshot.subsystemSlices.isNotEmpty()) {
+                    WidgetChartRenderer.renderStackedRails(snapshot.subsystemSlices, 420, 26, trackColor)
+                } else {
+                    null
+                }
+            }
+
+            // Distinct data URI per widget/tab prevents PendingIntent filterEquals collisions
+            val openAppIntent = remember(appWidgetId, config.primaryModule.targetTab) {
+                Intent(context, MainActivity::class.java).apply {
+                    flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                    data = Uri.parse("pixelstats://widget/$appWidgetId/tab/${config.primaryModule.targetTab}")
+                    putExtra(MainActivity.EXTRA_TARGET_TAB, config.primaryModule.targetTab)
+                }
+            }
+
             GlanceTheme {
                 when (defaultSizeClass) {
                     "medium" -> MediumWidgetContent(
@@ -513,7 +547,11 @@ private fun LargeWidgetContent(
 
         Spacer(GlanceModifier.height(8.dp))
         Text(
-            text = "${bound.subValue}  •  ${bound.screenSplitSummary}",
+            text = if (config.showScreenSplit) {
+                "${bound.subValue}  •  ${bound.screenSplitSummary}"
+            } else {
+                bound.subValue
+            },
             style = TextStyle(color = secondaryText, fontSize = 10.sp),
             maxLines = 1
         )

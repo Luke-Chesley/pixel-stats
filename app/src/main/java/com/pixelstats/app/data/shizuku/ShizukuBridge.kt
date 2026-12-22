@@ -4,8 +4,8 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
-import android.os.Build
 import android.os.IBinder
+import android.os.SystemClock
 import com.pixelstats.app.BuildConfig
 import com.pixelstats.app.IShellService
 import com.pixelstats.app.domain.ShizukuStatus
@@ -24,20 +24,23 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import rikka.shizuku.Shizuku
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicLong
 
 /**
- * Manages Shizuku permission, lifecycle, and timeout-guarded UserService binding.
- * Executes only fixed DiagnosticCommand IDs and auto-unbinds after 20s of inactivity
- * so the uid-2000 shell process does not remain resident unnecessarily.
+ * Manages Shizuku permission, authoritative enable/disable policy, protocol versioning,
+ * non-blocking Binder deadlines, backoff, and 20s idle UserService auto-unbind.
  */
 class ShizukuBridge(private val context: Context) {
 
     companion object {
         const val REQUEST_CODE = 1107
+        const val SHELL_SERVICE_PROTOCOL_VERSION = 2
         private const val BIND_TIMEOUT_MS = 5_000L
         private const val EXEC_TIMEOUT_MS = 5_000L
         private const val IDLE_UNBIND_DELAY_MS = 20_000L
+        private const val FAILURE_BACKOFF_MS = 15_000L
+        private const val PACKAGE_CACHE_MS = 30_000L
         private val KNOWN_SHIZUKU_PACKAGES = listOf(
             "moe.shizuku.privileged.api",
             "af.shizuku.plus.api",
@@ -46,17 +49,40 @@ class ShizukuBridge(private val context: Context) {
         )
     }
 
-    private val _status = MutableStateFlow(ShizukuStatus.NOT_RUNNING)
+    private val _status = MutableStateFlow(ShizukuStatus.DISABLED)
     val status: StateFlow<ShizukuStatus> = _status.asStateFlow()
 
     private val commandCounter = AtomicLong(0L)
     val commandsRun: Long get() = commandCounter.get()
 
+    private val generation = AtomicLong(0L)
+    val currentGeneration: Long get() = generation.get()
+
+    // Defaults to false until authoritative DataStore preference snapshot arrives
+    @Volatile
+    private var policyEnabled: Boolean = false
+    val isPolicyEnabled: Boolean get() = policyEnabled
+
+    @Volatile
+    private var backoffUntilElapsedMs: Long = 0L
+
+    @Volatile
+    private var cachedInstalledResult: Boolean = false
+    @Volatile
+    private var lastInstalledCheckElapsedMs: Long = 0L
+
     private val bridgeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val binderExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "ps-shizuku-binder").apply { isDaemon = true }
+    }
+    private val unbindExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "ps-shizuku-unbind").apply { isDaemon = true }
+    }
     private val bindMutex = Mutex()
 
     @Volatile
     private var shellService: IShellService? = null
+    @Volatile
     private var pendingConnect: CompletableDeferred<IShellService?>? = null
     @Volatile
     private var idleUnbindJob: Job? = null
@@ -68,7 +94,7 @@ class ShizukuBridge(private val context: Context) {
             .daemon(false)
             .processNameSuffix("shizuku_shell")
             .debuggable(BuildConfig.DEBUG)
-            .version(BuildConfig.VERSION_CODE)
+            .version(BuildConfig.VERSION_CODE * 100 + SHELL_SERVICE_PROTOCOL_VERSION)
     }
 
     private val serviceConnection = object : ServiceConnection {
@@ -77,6 +103,17 @@ class ShizukuBridge(private val context: Context) {
                 IShellService.Stub.asInterface(service)
             } else {
                 null
+            }
+            if (!policyEnabled) {
+                if (stub != null) {
+                    binderExecutor.execute {
+                        runCatching { Shizuku.unbindUserService(userServiceArgs, this, true) }
+                    }
+                }
+                pendingConnect?.complete(null)
+                pendingConnect = null
+                _status.value = ShizukuStatus.DISABLED
+                return
             }
             shellService = stub
             _status.value = if (stub != null) ShizukuStatus.CONNECTED else ShizukuStatus.ERROR
@@ -96,15 +133,22 @@ class ShizukuBridge(private val context: Context) {
 
     private val binderDeadListener = Shizuku.OnBinderDeadListener {
         shellService = null
-        _status.value = ShizukuStatus.NOT_RUNNING
+        pendingConnect?.complete(null)
+        pendingConnect = null
+        _status.value = if (policyEnabled) ShizukuStatus.NOT_RUNNING else ShizukuStatus.DISABLED
     }
 
     private val permissionResultListener =
         Shizuku.OnRequestPermissionResultListener { requestCode, grantResult ->
             if (requestCode == REQUEST_CODE) {
-                if (grantResult == PackageManager.PERMISSION_GRANTED) {
+                if (!policyEnabled) {
+                    _status.value = ShizukuStatus.DISABLED
+                } else if (grantResult == PackageManager.PERMISSION_GRANTED) {
+                    clearBackoff()
                     refreshStatus()
                 } else {
+                    generation.incrementAndGet()
+                    unbind()
                     _status.value = ShizukuStatus.PERMISSION_REQUIRED
                 }
             }
@@ -121,7 +165,30 @@ class ShizukuBridge(private val context: Context) {
         refreshStatus()
     }
 
+    fun setPolicyEnabled(enabled: Boolean): Long {
+        val nextGen = generation.incrementAndGet()
+        policyEnabled = enabled
+        if (!enabled) {
+            pendingConnect?.complete(null)
+            pendingConnect = null
+            unbind()
+            _status.value = ShizukuStatus.DISABLED
+        } else {
+            clearBackoff()
+            refreshStatus()
+        }
+        return nextGen
+    }
+
+    fun clearBackoff() {
+        backoffUntilElapsedMs = 0L
+    }
+
     fun refreshStatus(): ShizukuStatus {
+        if (!policyEnabled) {
+            _status.value = ShizukuStatus.DISABLED
+            return ShizukuStatus.DISABLED
+        }
         val current = try {
             if (!Shizuku.pingBinder()) {
                 if (isAnyShizukuInstalled()) ShizukuStatus.NOT_RUNNING else ShizukuStatus.NOT_INSTALLED
@@ -140,6 +207,10 @@ class ShizukuBridge(private val context: Context) {
     }
 
     fun requestPermission() {
+        if (!policyEnabled) {
+            _status.value = ShizukuStatus.DISABLED
+            return
+        }
         try {
             if (Shizuku.pingBinder() && !Shizuku.isPreV11()) {
                 Shizuku.requestPermission(REQUEST_CODE)
@@ -150,7 +221,21 @@ class ShizukuBridge(private val context: Context) {
     }
 
     suspend fun ensureConnected(): Boolean = withContext(Dispatchers.IO) {
+        if (!policyEnabled) {
+            _status.value = ShizukuStatus.DISABLED
+            return@withContext false
+        }
+        if (SystemClock.elapsedRealtime() < backoffUntilElapsedMs) {
+            return@withContext false
+        }
         bindMutex.withLock {
+            if (!policyEnabled) {
+                _status.value = ShizukuStatus.DISABLED
+                return@withLock false
+            }
+            if (SystemClock.elapsedRealtime() < backoffUntilElapsedMs) {
+                return@withLock false
+            }
             idleUnbindJob?.cancel()
             val existing = shellService
             if (existing != null && existing.asBinder().isBinderAlive) {
@@ -159,33 +244,46 @@ class ShizukuBridge(private val context: Context) {
             }
 
             val st = refreshStatus()
-            if (st == ShizukuStatus.NOT_INSTALLED ||
+            if (st == ShizukuStatus.DISABLED ||
+                st == ShizukuStatus.NOT_INSTALLED ||
                 st == ShizukuStatus.NOT_RUNNING ||
                 st == ShizukuStatus.PERMISSION_REQUIRED
             ) {
                 return@withLock false
             }
 
+            val bindGen = generation.get()
             val deferred = CompletableDeferred<IShellService?>()
             pendingConnect = deferred
             _status.value = ShizukuStatus.CONNECTING
 
-            try {
-                Shizuku.bindUserService(userServiceArgs, serviceConnection)
-            } catch (_: Throwable) {
-                pendingConnect = null
-                _status.value = ShizukuStatus.ERROR
-                return@withLock false
+            // Run bindUserService on the dedicated daemon executor so the deadline starts immediately
+            // even if bindUserService itself blocks inside IPC.
+            val bound = withTimeoutOrNull(BIND_TIMEOUT_MS) {
+                binderExecutor.execute {
+                    try {
+                        if (!policyEnabled || generation.get() != bindGen) {
+                            deferred.complete(null)
+                            return@execute
+                        }
+                        Shizuku.bindUserService(userServiceArgs, serviceConnection)
+                    } catch (_: Throwable) {
+                        deferred.complete(null)
+                    }
+                }
+                deferred.await()
             }
 
-            val bound = withTimeoutOrNull(BIND_TIMEOUT_MS) { deferred.await() }
-            if (bound == null) {
+            if (bound == null || !policyEnabled || generation.get() != bindGen) {
                 pendingConnect = null
-                // Official Shizuku 13.6.0 hangs on bindUserService on Android 17 (API 37+)
-                _status.value = if (Build.VERSION.SDK_INT >= 36) {
-                    ShizukuStatus.ANDROID17_BIND_TIMEOUT
+                generation.incrementAndGet()
+                if (!policyEnabled) {
+                    unbind()
+                    _status.value = ShizukuStatus.DISABLED
                 } else {
-                    ShizukuStatus.ERROR
+                    backoffUntilElapsedMs = SystemClock.elapsedRealtime() + FAILURE_BACKOFF_MS
+                    cleanupBindAttempt()
+                    _status.value = ShizukuStatus.BIND_TIMEOUT
                 }
                 return@withLock false
             }
@@ -193,23 +291,49 @@ class ShizukuBridge(private val context: Context) {
         }
     }
 
-    suspend fun exec(command: DiagnosticCommand, maxBytes: Int = 256 * 1024): String? =
-        withContext(Dispatchers.IO) {
-            if (!ensureConnected()) return@withContext null
-            val service = shellService ?: return@withContext null
-            try {
-                commandCounter.incrementAndGet()
-                val result = withTimeoutOrNull(EXEC_TIMEOUT_MS) {
-                    service.runDiagnostic(command.id, maxBytes)
+    suspend fun exec(
+        command: DiagnosticCommand,
+        maxBytes: Int = 256 * 1024,
+        expectedGeneration: Long = generation.get()
+    ): String? = withContext(Dispatchers.IO) {
+        if (!policyEnabled || generation.get() != expectedGeneration) return@withContext null
+        if (!ensureConnected()) return@withContext null
+        if (!policyEnabled || generation.get() != expectedGeneration) return@withContext null
+        val service = shellService ?: return@withContext null
+
+        val resultDeferred = CompletableDeferred<String?>()
+        val callGen = generation.get()
+        commandCounter.incrementAndGet()
+        val result = withTimeoutOrNull(EXEC_TIMEOUT_MS) {
+            binderExecutor.execute {
+                val out = try {
+                    if (!policyEnabled || generation.get() != callGen) {
+                        null
+                    } else {
+                        service.runDiagnostic(command.id, maxBytes)
+                    }
+                } catch (_: Throwable) {
+                    null
                 }
-                scheduleIdleUnbind()
-                if (result == null || result.startsWith("ERROR:")) null else result
-            } catch (_: Throwable) {
-                shellService = null
-                refreshStatus()
-                null
+                resultDeferred.complete(out)
             }
+            resultDeferred.await()
         }
+
+        if (!policyEnabled || generation.get() != expectedGeneration) {
+            return@withContext null
+        }
+
+        if (result == null) {
+            backoffUntilElapsedMs = SystemClock.elapsedRealtime() + FAILURE_BACKOFF_MS
+            generation.incrementAndGet()
+            unbind()
+            return@withContext null
+        }
+
+        scheduleIdleUnbind()
+        if (result.startsWith("ERROR:")) null else result
+    }
 
     private fun scheduleIdleUnbind() {
         idleUnbindJob?.cancel()
@@ -219,22 +343,33 @@ class ShizukuBridge(private val context: Context) {
         }
     }
 
+    private fun cleanupBindAttempt() {
+        shellService = null
+        unbindExecutor.execute {
+            runCatching { Shizuku.unbindUserService(userServiceArgs, serviceConnection, true) }
+        }
+    }
+
     fun unbind() {
         idleUnbindJob?.cancel()
         idleUnbindJob = null
-        try {
-            if (shellService != null) {
-                Shizuku.unbindUserService(userServiceArgs, serviceConnection, true)
-            }
-        } catch (_: Throwable) {
-        }
+        val hadService = shellService != null
         shellService = null
+        if (hadService) {
+            unbindExecutor.execute {
+                runCatching { Shizuku.unbindUserService(userServiceArgs, serviceConnection, true) }
+            }
+        }
         refreshStatus()
     }
 
     private fun isAnyShizukuInstalled(): Boolean {
+        val nowMs = SystemClock.elapsedRealtime()
+        if (lastInstalledCheckElapsedMs > 0L && (nowMs - lastInstalledCheckElapsedMs) < PACKAGE_CACHE_MS) {
+            return cachedInstalledResult
+        }
         val pm = context.packageManager
-        return KNOWN_SHIZUKU_PACKAGES.any { pkg ->
+        val installed = KNOWN_SHIZUKU_PACKAGES.any { pkg ->
             try {
                 pm.getPackageInfo(pkg, 0)
                 true
@@ -242,5 +377,8 @@ class ShizukuBridge(private val context: Context) {
                 false
             }
         }
+        cachedInstalledResult = installed
+        lastInstalledCheckElapsedMs = nowMs
+        return installed
     }
 }

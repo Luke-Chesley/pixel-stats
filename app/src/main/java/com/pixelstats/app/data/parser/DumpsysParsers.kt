@@ -147,12 +147,13 @@ object DumpsysParsers {
     private val componentLineRegex =
         Regex("""^([A-Za-z0-9_]+):\s*([\d.]+)\s+apps:\s*([\d.]+)""")
     private val uidPowerRegex =
-        Regex("""^Uid\s+(u\d+(?:a|s|i|sdk)\d+|\d+):\s*([\d.]+)(?:\s*\(([^)]+)\))?""")
+        Regex("""^(?:UID|Uid)\s+(u\d+(?:ai|a|s|i|sdk)\d+|\d+):\s*([\d.]+)(.*)$""")
     private val detailTokenRegex =
         Regex("""([a-zA-Z0-9_]+)=([\d.]+)""")
 
     private val uidAppRegex = Regex("""u(\d+)a(\d+)""")
     private val uidSysRegex = Regex("""u(\d+)s(\d+)""")
+    private val uidAiRegex = Regex("""u(\d+)ai(\d+)""")
     private val uidIsoRegex = Regex("""u(\d+)i(\d+)""")
     private val uidSdkRegex = Regex("""u(\d+)sdk(\d+)""")
 
@@ -161,12 +162,15 @@ object DumpsysParsers {
         selfUid: Int = -1,
         uidResolver: (Int) -> Pair<String, String> = { uid -> "uid.$uid" to "UID $uid" }
     ): BatteryStatsResult {
+        var foundPowerSection = false
         var inPowerSection = false
         var sectionHeaderIndent = 0
         var subSection = "global"
+        var activeUidIndent = -1
         var capacity = 4970.0
         var computedDrain = 0.0
         var actualDrain = 0.0
+        val isTruncated = raw.contains("<<TRUNCATED>>")
 
         val globalComponents = linkedMapOf<String, Double>()
         val screenOnComponents = linkedMapOf<String, Double>()
@@ -176,9 +180,12 @@ object DumpsysParsers {
         raw.lineSequence().forEach { rawLine ->
             if (rawLine.length > MAX_LINE_LENGTH) return@forEach
             val trimmed = rawLine.trim()
+            if (trimmed == "<<TRUNCATED>>") return@forEach
+
             if (!inPowerSection) {
-                if (trimmed.startsWith("Estimated power use (mAh):")) {
+                if (!foundPowerSection && trimmed.startsWith("Estimated power use (mAh):")) {
                     inPowerSection = true
+                    foundPowerSection = true
                     sectionHeaderIndent = rawLine.indexOfFirst { !it.isWhitespace() }.coerceAtLeast(0)
                 }
                 return@forEach
@@ -188,8 +195,42 @@ object DumpsysParsers {
             if (trimmed.isEmpty()) return@forEach
 
             val leadingSpaces = rawLine.indexOfFirst { !it.isWhitespace() }
+
+            // Check UID rows BEFORE section-exit: Android 16+ places UID lines at sectionHeaderIndent.
+            if (leadingSpaces >= sectionHeaderIndent) {
+                uidPowerRegex.find(trimmed)?.let { m ->
+                    val uid = parseAndroidUid(m.groupValues[1]) ?: return@forEach
+                    val totalMah = m.groupValues[2].toDoubleOrNull() ?: return@forEach
+                    val details = m.groupValues[3]
+                    val parts = mutableMapOf<String, Double>()
+                    if (details.isNotBlank()) {
+                        detailTokenRegex.findAll(details).forEach { tok ->
+                            parts[tok.groupValues[1].lowercase()] = tok.groupValues[2].toDoubleOrNull() ?: 0.0
+                        }
+                    }
+                    val (pkg, label) = uidResolver(uid)
+                    subSection = "uids"
+                    activeUidIndent = leadingSpaces
+                    uidEntries += AppDrainEntry(
+                        uid = uid,
+                        packageName = pkg,
+                        appLabel = label,
+                        totalMah = totalMah,
+                        sharePct = 0.0,
+                        cpuMah = parts["cpu"] ?: 0.0,
+                        radioMah = parts["radio"] ?: parts["mobile_radio"] ?: 0.0,
+                        wifiMah = parts["wifi"] ?: 0.0,
+                        screenMah = parts["screen"] ?: 0.0,
+                        wakelockMah = parts["wake"] ?: parts["wakelock"] ?: 0.0,
+                        isSelf = (selfUid > 0 && uid == selfUid)
+                    )
+                    return@forEach
+                }
+            }
+
             if (leadingSpaces in 0..sectionHeaderIndent) {
                 inPowerSection = false
+                activeUidIndent = -1
                 return@forEach
             }
 
@@ -203,47 +244,45 @@ object DumpsysParsers {
             when {
                 trimmed == "Global" -> {
                     subSection = "global"
+                    activeUidIndent = -1
                     return@forEach
                 }
                 trimmed.startsWith("(on battery, screen on)") -> {
                     subSection = "screen_on"
+                    activeUidIndent = -1
                     return@forEach
                 }
                 trimmed.startsWith("(on battery, screen off") -> {
                     subSection = "screen_off"
+                    activeUidIndent = -1
                     return@forEach
                 }
                 trimmed.startsWith("Per-app") || trimmed.startsWith("All apps") -> {
                     subSection = "uids"
+                    activeUidIndent = -1
                     return@forEach
                 }
             }
 
-            uidPowerRegex.find(trimmed)?.let { m ->
-                val uid = parseAndroidUid(m.groupValues[1]) ?: return@forEach
-                val totalMah = m.groupValues[2].toDoubleOrNull() ?: return@forEach
-                val details = m.groupValues[3]
-                val parts = mutableMapOf<String, Double>()
-                if (details.isNotBlank()) {
-                    detailTokenRegex.findAll(details).forEach { tok ->
-                        parts[tok.groupValues[1].lowercase()] = tok.groupValues[2].toDoubleOrNull() ?: 0.0
+            // Handle multi-line component continuations following a UID row
+            if (subSection == "uids" && uidEntries.isNotEmpty() && activeUidIndent >= 0 && leadingSpaces > activeUidIndent) {
+                val matches = detailTokenRegex.findAll(trimmed).toList()
+                if (matches.isNotEmpty()) {
+                    var prev = uidEntries[uidEntries.lastIndex]
+                    matches.forEach { tok ->
+                        val v = tok.groupValues[2].toDoubleOrNull() ?: 0.0
+                        prev = when (tok.groupValues[1].lowercase()) {
+                            "cpu" -> prev.copy(cpuMah = prev.cpuMah + v)
+                            "radio", "mobile_radio" -> prev.copy(radioMah = prev.radioMah + v)
+                            "wifi" -> prev.copy(wifiMah = prev.wifiMah + v)
+                            "screen" -> prev.copy(screenMah = prev.screenMah + v)
+                            "wake", "wakelock" -> prev.copy(wakelockMah = prev.wakelockMah + v)
+                            else -> prev
+                        }
                     }
+                    uidEntries[uidEntries.lastIndex] = prev
+                    return@forEach
                 }
-                val (pkg, label) = uidResolver(uid)
-                uidEntries += AppDrainEntry(
-                    uid = uid,
-                    packageName = pkg,
-                    appLabel = label,
-                    totalMah = totalMah,
-                    sharePct = 0.0,
-                    cpuMah = parts["cpu"] ?: 0.0,
-                    radioMah = parts["radio"] ?: parts["mobile_radio"] ?: 0.0,
-                    wifiMah = parts["wifi"] ?: 0.0,
-                    screenMah = parts["screen"] ?: 0.0,
-                    wakelockMah = parts["wake"] ?: parts["wakelock"] ?: 0.0,
-                    isSelf = (selfUid > 0 && uid == selfUid)
-                )
-                return@forEach
             }
 
             componentLineRegex.find(trimmed)?.let { m ->
@@ -275,7 +314,9 @@ object DumpsysParsers {
                 actualDrainMah = actualDrain,
                 components = globalComponents,
                 screenOnComponents = screenOnComponents,
-                screenOffComponents = screenOffComponents
+                screenOffComponents = screenOffComponents,
+                hasPowerSection = foundPowerSection,
+                isTruncated = isTruncated
             ),
             appEntries = normalizedApps
         )
@@ -283,26 +324,42 @@ object DumpsysParsers {
 
     internal fun parseAndroidUid(token: String): Int? {
         val trimmed = token.trim()
-        trimmed.toIntOrNull()?.let { return it }
+        trimmed.toIntOrNull()?.takeIf { it >= 0 }?.let { return it }
+
+        fun combine(user: Int, appId: Int): Int? {
+            val uid = user.toLong() * 100_000L + appId.toLong()
+            return if (uid in 0L..Int.MAX_VALUE.toLong()) uid.toInt() else null
+        }
+
         uidAppRegex.matchEntire(trimmed)?.let { m ->
             val user = m.groupValues[1].toIntOrNull() ?: return null
             val appId = m.groupValues[2].toIntOrNull() ?: return null
-            return user * 100_000 + 10_000 + appId
+            if (appId !in 0..9_999) return null
+            return combine(user, 10_000 + appId)
         }
         uidSysRegex.matchEntire(trimmed)?.let { m ->
             val user = m.groupValues[1].toIntOrNull() ?: return null
             val sysId = m.groupValues[2].toIntOrNull() ?: return null
-            return user * 100_000 + sysId
-        }
-        uidIsoRegex.matchEntire(trimmed)?.let { m ->
-            val user = m.groupValues[1].toIntOrNull() ?: return null
-            val isoId = m.groupValues[2].toIntOrNull() ?: return null
-            return user * 100_000 + 99_000 + isoId
+            if (sysId !in 0..9_999) return null
+            return combine(user, sysId)
         }
         uidSdkRegex.matchEntire(trimmed)?.let { m ->
             val user = m.groupValues[1].toIntOrNull() ?: return null
             val sdkId = m.groupValues[2].toIntOrNull() ?: return null
-            return user * 100_000 + 20_000 + sdkId
+            if (sdkId !in 0..9_999) return null
+            return combine(user, 20_000 + sdkId)
+        }
+        uidAiRegex.matchEntire(trimmed)?.let { m ->
+            val user = m.groupValues[1].toIntOrNull() ?: return null
+            val aiId = m.groupValues[2].toIntOrNull() ?: return null
+            if (aiId !in 0..8_999) return null
+            return combine(user, 90_000 + aiId)
+        }
+        uidIsoRegex.matchEntire(trimmed)?.let { m ->
+            val user = m.groupValues[1].toIntOrNull() ?: return null
+            val isoId = m.groupValues[2].toIntOrNull() ?: return null
+            if (isoId !in 0..999) return null
+            return combine(user, 99_000 + isoId)
         }
         return null
     }
@@ -413,19 +470,41 @@ object DumpsysParsers {
     private val btDeviceRegex =
         Regex("""([0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}).*?name=([^,\]]+)""")
     private val btBatteryRegex = Regex("""batteryLevel\s*[=:]\s*(\d+)""", RegexOption.IGNORE_CASE)
+    private val btStateNumRegex = Regex("""mConnectionState\s*=\s*(\d+)""")
+    private val btDisconnectedRegex =
+        Regex("""\b(?:DISCONNECTED|DISCONNECTING|CONNECTING)\b""", RegexOption.IGNORE_CASE)
+    private val btConnectedRegex =
+        Regex("""\b(?:STATE_CONNECTED|CONNECTED)\b""", RegexOption.IGNORE_CASE)
+
+    internal fun parseBtConnectionState(line: String): Boolean? {
+        btStateNumRegex.find(line)?.groupValues?.get(1)?.toIntOrNull()?.let { code ->
+            return when (code) {
+                2 -> true
+                0, 1, 3 -> false
+                else -> null
+            }
+        }
+        if (btDisconnectedRegex.containsMatchIn(line)) return false
+        if (btConnectedRegex.containsMatchIn(line)) return true
+        return null
+    }
 
     fun parseBluetoothBattery(raw: String): List<BluetoothDeviceBattery> {
         val result = linkedMapOf<String, BluetoothDeviceBattery>()
         var lastAddress: String? = null
         raw.lineSequence().forEach { line ->
             if (line.length > MAX_LINE_LENGTH) return@forEach
+            val trimmed = line.trim()
+            if (trimmed.isEmpty()) {
+                lastAddress = null
+                return@forEach
+            }
             btDeviceRegex.find(line)?.let { m ->
                 val addr = m.groupValues[1].uppercase()
                 val name = m.groupValues[2].trim().removeSurrounding("\"")
                 val batt = btBatteryRegex.find(line)?.groupValues?.get(1)?.toIntOrNull()
                     ?.takeIf { it in 0..100 }
-                val connected = line.contains("CONNECTED", ignoreCase = true) ||
-                    line.contains("mConnectionState=2")
+                val connected = parseBtConnectionState(line) ?: false
                 result[addr] = BluetoothDeviceBattery(
                     name = name.ifBlank { addr },
                     address = addr,
@@ -434,14 +513,21 @@ object DumpsysParsers {
                 )
                 lastAddress = addr
             } ?: run {
+                // Reset continuation context at unindented section boundaries
+                if (!line.startsWith(" ") && !line.startsWith("\t")) {
+                    lastAddress = null
+                    return@run
+                }
                 val addr = lastAddress ?: return@run
+                val prev = result[addr] ?: return@run
                 val batt = btBatteryRegex.find(line)?.groupValues?.get(1)?.toIntOrNull()
                     ?.takeIf { it in 0..100 }
-                if (batt != null) {
-                    val prev = result[addr]
-                    if (prev != null && prev.batteryPct == null) {
-                        result[addr] = prev.copy(batteryPct = batt)
-                    }
+                val stateUpdate = parseBtConnectionState(line)
+                if ((batt != null && prev.batteryPct == null) || stateUpdate != null) {
+                    result[addr] = prev.copy(
+                        batteryPct = prev.batteryPct ?: batt,
+                        connected = stateUpdate ?: prev.connected
+                    )
                 }
             }
         }

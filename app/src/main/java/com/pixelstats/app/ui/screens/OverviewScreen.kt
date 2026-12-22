@@ -77,8 +77,10 @@ fun OverviewScreen(
             }
         }
 
-        // Quiet Shizuku banner when not connected
-        if (snapshot.shizukuStatus != ShizukuStatus.CONNECTED) {
+        // Quiet Shizuku banner when enabled and not connected
+        if (snapshot.shizukuStatus != ShizukuStatus.CONNECTED &&
+            snapshot.shizukuStatus != ShizukuStatus.DISABLED
+        ) {
             item {
                 ShizukuQuietBanner(
                     status = snapshot.shizukuStatus,
@@ -103,12 +105,20 @@ fun OverviewScreen(
                     ) {
                         Column {
                             Text(
-                                text = if (snapshot.battery.isCharging) "Charging Power" else "Live Power Draw",
+                                text = when {
+                                    snapshot.battery.isCharging && snapshot.battery.powerMw > 50.0 -> "Plugged In (Net Drain)"
+                                    snapshot.battery.isCharging -> "Charging Power"
+                                    else -> "Live Power Draw"
+                                },
                                 style = MaterialTheme.typography.labelLarge,
                                 color = MaterialTheme.colorScheme.onPrimaryContainer
                             )
                             Text(
-                                text = TelemetryFormatters.formatWatts(snapshot.battery.powerMw, showSign = true),
+                                text = if (snapshot.battery.currentAvailable) {
+                                    TelemetryFormatters.formatWatts(snapshot.battery.powerMw, showSign = true)
+                                } else {
+                                    "—"
+                                },
                                 style = MaterialTheme.typography.displaySmall.copy(fontFeatureSettings = "tnum"),
                                 fontWeight = FontWeight.Bold,
                                 color = MaterialTheme.colorScheme.onPrimaryContainer
@@ -162,6 +172,15 @@ fun OverviewScreen(
                         )
                     }
 
+                    if (aggregated.isFallbackSinceCharge) {
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            text = "Last 24h (no charge session logged yet)",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.78f)
+                        )
+                    }
+
                     Spacer(Modifier.height(12.dp))
 
                     Row(
@@ -169,7 +188,7 @@ fun OverviewScreen(
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         MetricPill(
-                            label = "${selectedWindow.shortLabel} Avg",
+                            label = "${if (aggregated.isFallbackSinceCharge) "24h*" else selectedWindow.shortLabel} Avg",
                             value = TelemetryFormatters.formatMw(
                                 if (aggregated.sampleCount > 0) aggregated.avgPowerMw else kotlin.math.abs(snapshot.battery.powerMw)
                             ),
@@ -177,7 +196,7 @@ fun OverviewScreen(
                             containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.72f)
                         )
                         MetricPill(
-                            label = "${selectedWindow.shortLabel} Peak",
+                            label = "${if (aggregated.isFallbackSinceCharge) "24h*" else selectedWindow.shortLabel} Peak",
                             value = TelemetryFormatters.formatMw(
                                 if (aggregated.sampleCount > 0) aggregated.peakPowerMw else kotlin.math.abs(snapshot.battery.powerMw)
                             ),
@@ -200,25 +219,48 @@ fun OverviewScreen(
                     ) {
                         MetricPill(
                             label = "Screen-On Drain",
-                            value = String.format(
-                                Locale.US,
-                                "%.1f%%/h • %s",
-                                aggregated.screenOnDrainPctPerHr,
-                                TelemetryFormatters.formatMw(aggregated.screenOnAvgPowerMw)
-                            ),
+                            value = if (aggregated.screenOnAvgPowerMw > 0.0 || aggregated.screenOnDrainPctPerHr > 0.0) {
+                                String.format(
+                                    Locale.US,
+                                    "%.1f%%/h • %s",
+                                    aggregated.screenOnDrainPctPerHr,
+                                    TelemetryFormatters.formatMw(aggregated.screenOnAvgPowerMw)
+                                )
+                            } else "—",
                             modifier = Modifier.weight(1f),
                             containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.6f)
                         )
                         MetricPill(
                             label = "Screen-Off Drain",
-                            value = String.format(
-                                Locale.US,
-                                "%.1f%%/h • %s",
-                                aggregated.screenOffDrainPctPerHr,
-                                TelemetryFormatters.formatMw(aggregated.screenOffAvgPowerMw)
-                            ),
+                            value = if (aggregated.screenOffAvgPowerMw > 0.0 || aggregated.screenOffDrainPctPerHr > 0.0) {
+                                String.format(
+                                    Locale.US,
+                                    "%.1f%%/h • %s",
+                                    aggregated.screenOffDrainPctPerHr,
+                                    TelemetryFormatters.formatMw(aggregated.screenOffAvgPowerMw)
+                                )
+                            } else "—",
                             modifier = Modifier.weight(1f),
                             containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.6f)
+                        )
+                    }
+                    if (aggregated.transitionMinutes > 0.5 || aggregated.gapMinutes > 0.5) {
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            text = buildString {
+                                append(String.format(Locale.US, "Observed: %.0fm", aggregated.coveredMinutes))
+                                if (aggregated.transitionMinutes > 0.5) {
+                                    append(String.format(Locale.US, " • Mixed %.0fm", aggregated.transitionMinutes))
+                                }
+                                if (aggregated.gapMinutes > 0.5) {
+                                    append(String.format(Locale.US, " • Gap %.0fm", aggregated.gapMinutes))
+                                }
+                                if (aggregated.overallDrainPctPerHr > 0.0) {
+                                    append(String.format(Locale.US, " • Slope %.1f%%/h", aggregated.overallDrainPctPerHr))
+                                }
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.78f)
                         )
                     }
                 }
@@ -226,7 +268,7 @@ fun OverviewScreen(
         }
 
         // Pixel ODPM Hardware Rails Preview
-        if (snapshot.subsystemSlices.isNotEmpty()) {
+        if (snapshot.subsystemSlices.isNotEmpty() || snapshot.railsWarmingUp) {
             item {
                 PixelCard(
                     modifier = Modifier.fillMaxWidth(),
@@ -235,10 +277,21 @@ fun OverviewScreen(
                     Column(modifier = Modifier.fillMaxWidth()) {
                         SectionHeader(
                             title = "Hardware Power Rails (ODPM)",
-                            subtitle = "${snapshot.rails.size} live Pixel rails via SystemHealthManager"
+                            subtitle = if (snapshot.railsWarmingUp) {
+                                "Warming up — collecting second timestamp for live mW deltas"
+                            } else {
+                                buildString {
+                                    append("${snapshot.rails.size} sensors via SystemHealthManager")
+                                    snapshot.railsIntervalSec?.let {
+                                        append(String.format(Locale.US, " • %.0fs delta", it))
+                                    }
+                                }
+                            }
                         )
-                        Spacer(Modifier.height(12.dp))
-                        StackedSubsystemBar(slices = snapshot.subsystemSlices)
+                        if (snapshot.subsystemSlices.isNotEmpty()) {
+                            Spacer(Modifier.height(12.dp))
+                            StackedSubsystemBar(slices = snapshot.subsystemSlices)
+                        }
                     }
                 }
             }
@@ -260,7 +313,9 @@ fun OverviewScreen(
                 BentoModuleTile(
                     icon = PixelIcons.Speed,
                     title = "CPU",
-                    primaryValue = String.format(Locale.US, "%.0f%%", snapshot.cpuLoadPct),
+                    primaryValue = snapshot.measuredCpuLoadPct?.let {
+                        String.format(Locale.US, "%.0f%%", it)
+                    } ?: "—",
                     secondaryValue = snapshot.cpuHeadroomPct?.let {
                         String.format(Locale.US, "Headroom %.0f%%", it)
                     } ?: "${snapshot.topCpuProcesses.size} active procs",
@@ -318,6 +373,7 @@ fun OverviewScreen(
         }
 
         item {
+            val connectedBt = snapshot.bluetoothDevices.filter { it.connected }
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(12.dp)
@@ -333,10 +389,10 @@ fun OverviewScreen(
                 BentoModuleTile(
                     icon = PixelIcons.Bluetooth,
                     title = "Bluetooth",
-                    primaryValue = "${snapshot.bluetoothDevices.count { it.connected }} linked",
-                    secondaryValue = snapshot.bluetoothDevices.firstOrNull()?.let {
+                    primaryValue = "${connectedBt.size} linked",
+                    secondaryValue = connectedBt.firstOrNull()?.let {
                         "${it.name}${it.batteryPct?.let { b -> " ($b%)" } ?: ""}"
-                    } ?: "Tap for details",
+                    } ?: "No active device",
                     onClick = { onNavigateTab(2) },
                     modifier = Modifier.weight(1f)
                 )
@@ -383,7 +439,7 @@ fun OverviewScreen(
                         }
                     }
                     Text(
-                        text = self.selfBatteryMah?.let { TelemetryFormatters.formatMah(it) } ?: "Eco",
+                        text = self.selfBatteryMah?.let { TelemetryFormatters.formatMah(it) } ?: "—",
                         style = MaterialTheme.typography.titleMedium.copy(fontFeatureSettings = "tnum"),
                         fontWeight = FontWeight.Bold,
                         color = MaterialTheme.colorScheme.onSecondaryContainer
@@ -466,9 +522,9 @@ fun ShizukuQuietBanner(
             actionLabel = "Authorize",
             onAction = onRequest
         )
-        ShizukuStatus.ANDROID17_BIND_TIMEOUT -> ShizukuBannerSpec(
-            title = "Android 17 Shizuku bind timeout",
-            body = "Official Shizuku 13.6.0 can hang on Android 17. Use an Android 17-compatible fork (e.g., thedjchi/Shizuku or Shizuku+) and tap Retry.",
+        ShizukuStatus.BIND_TIMEOUT -> ShizukuBannerSpec(
+            title = "Shizuku service bind timed out",
+            body = "Could not bind the Shizuku UserService before the deadline. Ensure your Shizuku manager is running and compatible with this Android version, then tap Retry.",
             actionLabel = "Retry",
             onAction = onRetry
         )

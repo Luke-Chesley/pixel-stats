@@ -186,6 +186,7 @@ private fun WidgetConfigScreen(
                             try {
                                 val sanitized = WidgetConfig.sanitize(config)
                                 app.preferences.saveWidgetConfig(sanitized)
+                                app.repository.invalidateWidgetCaches()
                                 val mgr = GlanceAppWidgetManager(app)
                                 val glanceId = mgr.getGlanceIdBy(appWidgetId)
                                 when (detectedSizeClass) {
@@ -227,6 +228,11 @@ private fun WidgetConfigScreen(
                     com.pixelstats.app.domain.SubsystemPowerSlice("Modem", 400.0, 20.0, 2),
                     com.pixelstats.app.domain.SubsystemPowerSlice("GPU", 250.0, 12.5, 1)
                 )
+                val previewBadge = when {
+                    config.primaryModule == TelemetryModule.APP_DRAIN -> "Since charge"
+                    !WidgetConfig.supportsTimeWindow(config.primaryModule) -> "Live • ${config.aggregation.label}"
+                    else -> "${config.timeWindow.shortLabel} • ${config.aggregation.label}"
+                }
                 PixelCard(
                     modifier = Modifier.fillMaxWidth(),
                     containerColor = previewContainer
@@ -241,7 +247,7 @@ private fun WidgetConfigScreen(
                                 style = MaterialTheme.typography.labelLarge
                             )
                             Text(
-                                text = "${config.timeWindow.shortLabel} • ${config.aggregation.label}",
+                                text = previewBadge,
                                 style = MaterialTheme.typography.labelMedium,
                                 color = MaterialTheme.colorScheme.primary,
                                 fontWeight = FontWeight.Bold
@@ -281,7 +287,7 @@ private fun WidgetConfigScreen(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                                 ) {
-                                    config.secondaryModules.take(2).forEach { mod ->
+                                    config.visibleSecondaryModules().take(2).forEach { mod ->
                                         com.pixelstats.app.ui.components.MetricPill(
                                             label = mod.shortTitle,
                                             value = "Live",
@@ -345,21 +351,34 @@ private fun WidgetConfigScreen(
                 }
             }
 
-            // Time Window Picker
-            item {
-                SectionHeader("History Window")
-                Spacer(Modifier.height(8.dp))
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    TimeWindow.entries.forEach { w ->
-                        FilterChip(
-                            selected = config.timeWindow == w,
-                            onClick = { config = config.copy(timeWindow = w) },
-                            label = { Text(w.label) }
-                        )
+            // Time Window Picker (hidden for modules fixed to Live or Since charge)
+            if (WidgetConfig.supportsTimeWindow(config.primaryModule)) {
+                item {
+                    SectionHeader("History Window")
+                    Spacer(Modifier.height(8.dp))
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        TimeWindow.entries.forEach { w ->
+                            FilterChip(
+                                selected = config.timeWindow == w,
+                                onClick = { config = config.copy(timeWindow = w) },
+                                label = { Text(w.label) }
+                            )
+                        }
                     }
+                }
+            } else {
+                item {
+                    SectionHeader(
+                        "History Window",
+                        if (config.primaryModule == TelemetryModule.APP_DRAIN) {
+                            "Per-app batterystats data always covers the period since last full charge"
+                        } else {
+                            "This module always displays the latest live reading"
+                        }
+                    )
                 }
             }
 

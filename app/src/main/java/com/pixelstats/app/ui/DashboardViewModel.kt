@@ -64,6 +64,7 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
 
     private var pollingJob: Job? = null
     private var aggregationJob: Job? = null
+    private var manualRefreshJob: Job? = null
     private var currentTab: Int = 0
 
     fun setActiveTab(tab: Int) {
@@ -84,6 +85,7 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun startForegroundPolling() {
+        repo.shizuku.setForegroundActive(true)
         if (pollingJob?.isActive == true) return
         pollingJob = viewModelScope.launch {
             var tick = 0
@@ -105,6 +107,7 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun stopForegroundPolling() {
+        repo.shizuku.setForegroundActive(false)
         pollingJob?.cancel()
         pollingJob = null
     }
@@ -118,7 +121,8 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun forceRefreshNow() {
-        viewModelScope.launch {
+        if (manualRefreshJob?.isActive == true) return
+        manualRefreshJob = viewModelScope.launch {
             repo.shizuku.clearBackoff()
             val snap = repo.collectSample(
                 forceDeepShizuku = true,
@@ -162,8 +166,7 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun setShizukuEnabled(enabled: Boolean) {
         viewModelScope.launch {
-            repo.prefs.setShizukuEnabled(enabled)
-            repo.shizuku.setPolicyEnabled(enabled)
+            repo.setShizukuEnabledPreference(enabled)
             if (enabled) {
                 forceRefreshNow()
             } else {

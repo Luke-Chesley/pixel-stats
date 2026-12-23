@@ -2,7 +2,9 @@ package com.pixelstats.app.data.sampling
 
 import android.content.Context
 import android.os.PowerManager
-import androidx.glance.appwidget.updateAll
+import android.util.Log
+import androidx.glance.appwidget.GlanceAppWidget
+import androidx.glance.appwidget.GlanceAppWidgetManager
 import androidx.work.CoroutineWorker
 import androidx.work.ExistingPeriodicWorkPolicy
 import androidx.work.PeriodicWorkRequestBuilder
@@ -20,7 +22,9 @@ import java.util.concurrent.TimeUnit
 /**
  * Battery-friendly background telemetry collector using WorkManager.
  * Honors Doze, cancels periodic work for FOREGROUND_ONLY, skips idle Ultra-Eco runs
- * with no widgets, isolates per-widget update failures, and unbinds Shizuku when screen-off.
+ * with no widgets, waits outside collectMutex for planned background diagnostics,
+ * isolates per-widget-ID update failures (propagating CancellationException),
+ * and unbinds Shizuku when screen-off.
  */
 class SamplingWorker(
     appContext: Context,
@@ -49,17 +53,9 @@ class SamplingWorker(
                 isBackground = true
             )
             samplePersisted = true
+            app.repository.awaitActiveDiagnostics()
 
-            val activeClasses = activeWidgets.map { it.second }.toSet()
-            if ("compact" in activeClasses) {
-                runCatching { PixelStatsCompactWidget().updateAll(applicationContext) }
-            }
-            if ("medium" in activeClasses) {
-                runCatching { PixelStatsMediumWidget().updateAll(applicationContext) }
-            }
-            if ("large" in activeClasses) {
-                runCatching { PixelStatsLargeWidget().updateAll(applicationContext) }
-            }
+            updateWidgetsPerId(applicationContext)
             Result.success()
         } catch (ce: CancellationException) {
             throw ce
@@ -69,6 +65,41 @@ class SamplingWorker(
             if (!isInteractive) {
                 app.shizukuBridge.unbind()
             }
+        }
+    }
+
+    private suspend fun updateWidgetsPerId(context: Context) {
+        val manager = GlanceAppWidgetManager(context)
+        val targets: List<Pair<Class<out GlanceAppWidget>, () -> GlanceAppWidget>> = listOf(
+            PixelStatsCompactWidget::class.java to { PixelStatsCompactWidget() },
+            PixelStatsMediumWidget::class.java to { PixelStatsMediumWidget() },
+            PixelStatsLargeWidget::class.java to { PixelStatsLargeWidget() }
+        )
+        var total = 0
+        var failures = 0
+        for ((widgetClass, factory) in targets) {
+            val ids = try {
+                manager.getGlanceIds(widgetClass)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                failures++
+                continue
+            }
+            val widget = factory()
+            for (glanceId in ids) {
+                total++
+                try {
+                    widget.update(context, glanceId)
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
+                    failures++
+                }
+            }
+        }
+        if (failures > 0) {
+            runCatching { Log.w("SamplingWorker", "Failed updating $failures/$total widgets") }
         }
     }
 }

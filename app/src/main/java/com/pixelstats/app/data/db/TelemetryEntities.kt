@@ -1,5 +1,6 @@
 package com.pixelstats.app.data.db
 
+import androidx.room.ColumnInfo
 import androidx.room.Entity
 import androidx.room.Index
 import androidx.room.PrimaryKey
@@ -25,7 +26,9 @@ data class TelemetrySampleEntity(
     val txBytesPerSec: Long,
     val skinTempC: Double,
     val socTempC: Double,
-    val thermalStatus: Int
+    val thermalStatus: Int,
+    @ColumnInfo(defaultValue = "1") val currentValid: Boolean = true,
+    @ColumnInfo(defaultValue = "0") val cpuValid: Boolean = false
 )
 
 @Entity(

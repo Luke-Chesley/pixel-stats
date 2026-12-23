@@ -6,10 +6,12 @@ import com.pixelstats.app.data.db.PixelStatsDatabase
 import com.pixelstats.app.data.prefs.PreferencesRepository
 import com.pixelstats.app.data.sampling.SamplingScheduler
 import com.pixelstats.app.data.shizuku.ShizukuBridge
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.retryWhen
 import kotlinx.coroutines.launch
 
 class PixelStatsApp : Application() {
@@ -37,9 +39,15 @@ class PixelStatsApp : Application() {
             shizuku = shizukuBridge
         )
         appScope.launch {
-            val savedProfile = runCatching { preferences.pollingProfile.first() }.getOrNull()
-                ?: com.pixelstats.app.domain.PollingProfile.BALANCED
-            SamplingScheduler.schedule(this@PixelStatsApp, savedProfile)
+            preferences.pollingProfile
+                .retryWhen { cause, attempt ->
+                    if (cause is CancellationException) throw cause
+                    delay(minOf(30_000L, 500L * (1L shl minOf(attempt.toInt(), 6))))
+                    true
+                }
+                .collect { savedProfile ->
+                    SamplingScheduler.schedule(this@PixelStatsApp, savedProfile)
+                }
         }
     }
 }

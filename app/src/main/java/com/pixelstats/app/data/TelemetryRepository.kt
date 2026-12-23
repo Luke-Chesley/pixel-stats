@@ -6,53 +6,70 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Process
 import android.os.SystemClock
+import androidx.room.withTransaction
+import com.pixelstats.app.data.collector.PowerMonitorAggregator
 import com.pixelstats.app.data.collector.PublicTelemetryCollectors
+import com.pixelstats.app.data.collector.SelfHealthReading
 import com.pixelstats.app.data.db.PixelStatsDatabase
 import com.pixelstats.app.data.db.SelfMetricEntity
 import com.pixelstats.app.data.db.TelemetrySampleEntity
+import com.pixelstats.app.data.db.WindowHistorySnapshot
 import com.pixelstats.app.data.parser.DumpsysParsers
 import com.pixelstats.app.data.prefs.PreferencesRepository
+import com.pixelstats.app.data.prefs.TelemetryPreferences
 import com.pixelstats.app.data.shizuku.DiagnosticCommand
 import com.pixelstats.app.data.shizuku.ShizukuBridge
 import com.pixelstats.app.domain.AggregatedStats
 import com.pixelstats.app.domain.AggregationEngine
 import com.pixelstats.app.domain.AppDrainEntry
+import com.pixelstats.app.domain.BatterySnapshot
 import com.pixelstats.app.domain.BluetoothDeviceBattery
 import com.pixelstats.app.domain.CoolingDeviceReading
 import com.pixelstats.app.domain.GlobalPowerBreakdown
 import com.pixelstats.app.domain.LiveTelemetrySnapshot
+import com.pixelstats.app.domain.MemorySnapshot
+import com.pixelstats.app.domain.NetworkSnapshot
 import com.pixelstats.app.domain.PollingProfile
 import com.pixelstats.app.domain.ProcessUsageEntry
 import com.pixelstats.app.domain.SelfMonitorSnapshot
 import com.pixelstats.app.domain.ShizukuStatus
+import com.pixelstats.app.domain.StorageSnapshot
 import com.pixelstats.app.domain.TelemetryModule
 import com.pixelstats.app.domain.ThermalSensorReading
 import com.pixelstats.app.domain.TimeWindow
+import com.pixelstats.app.widget.PixelStatsCompactWidget
 import com.pixelstats.app.widget.PixelStatsCompactWidgetReceiver
+import com.pixelstats.app.widget.PixelStatsLargeWidget
 import com.pixelstats.app.widget.PixelStatsLargeWidgetReceiver
+import com.pixelstats.app.widget.PixelStatsMediumWidget
 import com.pixelstats.app.widget.PixelStatsMediumWidgetReceiver
+import androidx.glance.appwidget.updateAll
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.retryWhen
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Computes the minimal set of privileged Shizuku commands required right now
- * based on active UI tab (foreground), placed widget modules (background),
+ * based on active UI tab (foreground), visibly displayed widget modules (background),
  * polling profile cadence, and screen state.
  */
 internal object DiagnosticDemandPlanner {
@@ -77,6 +94,9 @@ internal object DiagnosticDemandPlanner {
 
         val out = linkedSetOf<DiagnosticCommand>()
         if (isBackground) {
+            if (profile == PollingProfile.FOREGROUND_ONLY || profile.backgroundIntervalMinutes <= 0L) {
+                return emptySet()
+            }
             if ((!isScreenOn && profile.pauseDeepPollsScreenOff) || placedWidgetModules.isEmpty()) {
                 return emptySet()
             }
@@ -123,100 +143,240 @@ internal object DiagnosticDemandPlanner {
     }
 }
 
+internal interface PublicTelemetrySource {
+    fun readBattery(): BatterySnapshot
+    suspend fun readPowerMonitors(forceRefresh: Boolean): PowerMonitorAggregator.AggregateResult
+    fun readThermalHeadroom(): Pair<Int, Float?>
+    fun readHeadroomUtilization(): Pair<Double?, Double?>
+    fun readMemory(): MemorySnapshot
+    fun readStorage(): StorageSnapshot
+    fun readNetwork(): NetworkSnapshot
+    fun readSelfHealthStats(forceRefresh: Boolean): SelfHealthReading
+}
+
+internal interface TelemetryHistoryStore {
+    suspend fun recordSampleAndSelfMetric(
+        sample: TelemetrySampleEntity,
+        pruneCutoffMs: Long?,
+        buildSelfMetric: () -> SelfMetricEntity
+    )
+    suspend fun getWindowHistorySnapshot(window: TimeWindow, nowWallMs: Long): WindowHistorySnapshot
+    suspend fun getTotalSampleCount(): Long
+    suspend fun getAvgSampleDurationMs(): Double?
+    fun getDatabaseSizeKb(): Long
+}
+
+private class RealPublicTelemetrySource(
+    private val collectors: PublicTelemetryCollectors
+) : PublicTelemetrySource {
+    override fun readBattery() = collectors.readBattery()
+    override suspend fun readPowerMonitors(forceRefresh: Boolean) = collectors.readPowerMonitors(forceRefresh)
+    override fun readThermalHeadroom() = collectors.readThermalHeadroom()
+    override fun readHeadroomUtilization() = collectors.readHeadroomUtilization()
+    override fun readMemory() = collectors.readMemory()
+    override fun readStorage() = collectors.readStorage()
+    override fun readNetwork() = collectors.readNetwork()
+    override fun readSelfHealthStats(forceRefresh: Boolean) = collectors.readSelfHealthStats(forceRefresh)
+}
+
+private class RoomTelemetryHistoryStore(
+    private val context: Context,
+    private val db: PixelStatsDatabase
+) : TelemetryHistoryStore {
+    private val dao = db.telemetryDao()
+
+    override suspend fun recordSampleAndSelfMetric(
+        sample: TelemetrySampleEntity,
+        pruneCutoffMs: Long?,
+        buildSelfMetric: () -> SelfMetricEntity
+    ) {
+        db.withTransaction {
+            dao.insertSample(sample)
+            if (pruneCutoffMs != null) {
+                dao.pruneSamplesBefore(pruneCutoffMs)
+                dao.pruneSelfMetricsBefore(pruneCutoffMs)
+            }
+            dao.insertSelfMetric(buildSelfMetric())
+        }
+    }
+
+    override suspend fun getWindowHistorySnapshot(window: TimeWindow, nowWallMs: Long): WindowHistorySnapshot {
+        val isSinceCharge = window == TimeWindow.SINCE_CHARGE
+        val fixedDurationMs = window.durationMs ?: (60 * 60_000L)
+        return dao.getWindowHistorySnapshot(
+            isSinceCharge = isSinceCharge,
+            fixedDurationMs = fixedDurationMs,
+            nowWallMs = nowWallMs
+        )
+    }
+
+    override suspend fun getTotalSampleCount(): Long = dao.getTotalSampleCount()
+    override suspend fun getAvgSampleDurationMs(): Double? = dao.getAvgSampleDurationMs()
+    override fun getDatabaseSizeKb(): Long {
+        val dbFile = context.getDatabasePath(PixelStatsDatabase.DB_NAME)
+        return if (dbFile.exists()) dbFile.length() / 1024L else 0L
+    }
+}
+
 /**
  * Thread-safe central telemetry coordinator combining:
- * 1) Public Android 15/16/17 APIs (ODPM PowerMonitor, signed Battery, Headroom, RAM, Network, throttled Self HealthStats)
- * 2) Authoritative, decoupled, demand-driven Shizuku uid-2000 fixed-argv diagnostics
- * 3) Compact 7-day Room time-series history, transactional writes, and under-lock monotonic freshness guards.
+ * 1) Public Android 15/16/17 APIs published immediately without stalling on Shizuku IPC
+ * 2) Serialized, fail-closed, generation-guarded, demand-driven Shizuku diagnostics
+ * 3) Transactional 7-day Room time-series history with per-metric validity and version-keyed caching.
  */
-class TelemetryRepository(
-    private val context: Context,
-    val db: PixelStatsDatabase,
-    val prefs: PreferencesRepository,
-    val shizuku: ShizukuBridge
+class TelemetryRepository internal constructor(
+    val prefs: TelemetryPreferences,
+    val shizuku: ShizukuBridge,
+    private val publicSource: PublicTelemetrySource,
+    private val historyStore: TelemetryHistoryStore,
+    private val activeWidgetsProvider: () -> List<Pair<Int, String>>,
+    private val uidLabelResolver: (Int) -> Pair<String, String>,
+    private val onRefreshWidgets: suspend () -> Unit,
+    private val myUidProvider: () -> Int,
+    private val clockElapsedMs: () -> Long,
+    private val clockWallMs: () -> Long,
+    private val repoScope: CoroutineScope
 ) {
+    constructor(
+        context: Context,
+        db: PixelStatsDatabase,
+        prefs: PreferencesRepository,
+        shizuku: ShizukuBridge
+    ) : this(
+        prefs = prefs,
+        shizuku = shizuku,
+        publicSource = RealPublicTelemetrySource(PublicTelemetryCollectors(context)),
+        historyStore = RoomTelemetryHistoryStore(context, db),
+        activeWidgetsProvider = { queryActiveWidgetIds(context) },
+        uidLabelResolver = { uid -> resolveAndroidUidLabel(context, uid) },
+        onRefreshWidgets = { refreshAllWidgets(context) },
+        myUidProvider = { Process.myUid() },
+        clockElapsedMs = { SystemClock.elapsedRealtime() },
+        clockWallMs = { System.currentTimeMillis() },
+        repoScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    )
+
     private data class CachedAgg(
         val cachedAtElapsedMs: Long,
         val dbVersion: Long,
         val stats: AggregatedStats
     )
 
-    private val dao = db.telemetryDao()
-    private val publicCollectors = PublicTelemetryCollectors(context)
-    private val repoScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val collectMutex = Mutex()
-    private val shizukuDiagMutex = Mutex()
+    private val diagDispatchLock = Any()
     private val aggFlightMutex = Mutex()
     private val stateLock = Any()
 
     private val _liveSnapshot = MutableStateFlow(LiveTelemetrySnapshot())
     val liveSnapshot: StateFlow<LiveTelemetrySnapshot> = _liveSnapshot.asStateFlow()
 
-    // Observed preferences cached in memory; Shizuku defaults to false until DataStore emits
-    private val prefsLoaded = CompletableDeferred<Unit>()
+    // Initial preference read gate; Shizuku remains disabled (fail-closed) on timeout or IO error
+    private val prefsInitAttemptDone = CompletableDeferred<Unit>()
     @Volatile
     private var currentPollingProfile: PollingProfile = PollingProfile.BALANCED
     @Volatile
     private var isShizukuEnabled: Boolean = false
     private val activeTab = AtomicInteger(0)
 
+    // Single-flight diagnostic execution state
+    private var activeDiagJob: Job? = null
+    private val pendingForceDiag = AtomicBoolean(false)
+    private var pendingDiagBackground = false
+
     // Timestamps and cached metadata
     @Volatile
     private var lastSampleElapsedMs: Long = 0L
-    private var lastPersistMs: Long = 0L
-    private var lastPruneMs: Long = 0L
+    private var lastPersistWallMs: Long = 0L
+    private var lastPruneWallMs: Long = 0L
     private val dbWriteVersion = AtomicLong(0L)
 
     private var cachedTotalSamples: Long = -1L
     private var cachedAvgDurationMs: Double = 0.0
     private var cachedDbSizeKb: Long = 0L
+    @Volatile
+    private var lastAcquireMs: Long = 0L
+    @Volatile
+    private var lastPersistDurationMs: Long = 0L
+    @Volatile
+    private var lastDiagDurationMs: Long = 0L
 
     @Volatile
     private var cachedActiveWidgets: List<Pair<Int, String>> = emptyList()
     @Volatile
     private var cachedWidgetModules: Set<TelemetryModule> = emptySet()
     @Volatile
-    private var lastWidgetsCheckMs: Long = 0L
+    private var lastWidgetIdsCheckMs: Long = 0L
+    @Volatile
+    private var lastWidgetModulesCheckMs: Long = 0L
 
     private val aggregatedCache = ConcurrentHashMap<Pair<TimeWindow, Int>, CachedAgg>()
-    private val inFlightAggs = ConcurrentHashMap<Pair<TimeWindow, Int>, Deferred<AggregatedStats>>()
+    private val inFlightAggs = ConcurrentHashMap<Triple<TimeWindow, Int, Long>, Deferred<AggregatedStats>>()
 
-    // Shizuku-derived caches (guarded by stateLock; purged immediately when disabled or permission lost)
+    // Latest public baseline (guarded by stateLock) so policy transitions never clobber public thermals
+    private var latestPublicBase: LiveTelemetrySnapshot = LiveTelemetrySnapshot()
+    private var latestPublicThermalStatus: Int = 0
+
+    // Shizuku-derived caches with per-source timestamps (guarded strictly by stateLock)
     private val lastCommandElapsedMs = ConcurrentHashMap<DiagnosticCommand, Long>()
     private var cachedBreakdown = GlobalPowerBreakdown()
+    private var cachedBreakdownElapsedMs: Long = 0L
     private var cachedAppDrain: List<AppDrainEntry> = emptyList()
+    private var cachedAppDrainElapsedMs: Long = 0L
     private var cachedThermalSensors: List<ThermalSensorReading> = emptyList()
     private var cachedCooling: List<CoolingDeviceReading> = emptyList()
-    private var cachedCpuPct: Double? = null
-    private var cachedCpuElapsedMs: Long = 0L
-    private var cachedCpuProcs: List<ProcessUsageEntry> = emptyList()
-    private var cachedMemProcs: List<ProcessUsageEntry> = emptyList()
-    private var cachedBluetooth: List<BluetoothDeviceBattery> = emptyList()
     private var cachedThermalStatus: Int? = null
     private var cachedThermalElapsedMs: Long = 0L
+    private var cachedCpuPct: Double? = null
+    private var cachedCpuProcs: List<ProcessUsageEntry> = emptyList()
+    private var cachedCpuElapsedMs: Long = 0L
+    private var cachedMemProcs: List<ProcessUsageEntry> = emptyList()
+    private var cachedMemProcsElapsedMs: Long = 0L
+    private var cachedBluetooth: List<BluetoothDeviceBattery> = emptyList()
+    private var cachedBluetoothElapsedMs: Long = 0L
 
-    private val uidLabelCache = ConcurrentHashMap<Int, Pair<String, String>>()
+    private val uidLabelCache = HashMap<Int, Pair<String, String>>()
 
     init {
         repoScope.launch {
-            val profile = runCatching { prefs.pollingProfile.first() }.getOrDefault(PollingProfile.BALANCED)
-            val enabled = runCatching { prefs.shizukuEnabled.first() }.getOrDefault(true)
-            currentPollingProfile = profile
-            applyShizukuEnabled(enabled)
-            prefsLoaded.complete(Unit)
-
-            launch {
-                prefs.pollingProfile.collect { currentPollingProfile = it }
-            }
-            launch {
-                prefs.shizukuEnabled.collect { applyShizukuEnabled(it) }
-            }
+            prefs.pollingProfile
+                .retryWhen { cause, attempt ->
+                    if (cause is CancellationException) throw cause
+                    delay(minOf(15_000L, 250L * (1L shl minOf(attempt.toInt(), 5))))
+                    true
+                }
+                .collect { currentPollingProfile = it }
+        }
+        repoScope.launch {
+            prefs.shizukuEnabled
+                .retryWhen { cause, attempt ->
+                    if (cause is CancellationException) throw cause
+                    applyShizukuEnabled(false)
+                    prefsInitAttemptDone.complete(Unit)
+                    delay(minOf(15_000L, 250L * (1L shl minOf(attempt.toInt(), 5))))
+                    true
+                }
+                .collect { enabled ->
+                    applyShizukuEnabled(enabled)
+                    prefsInitAttemptDone.complete(Unit)
+                }
         }
         repoScope.launch {
             shizuku.status.collect { st ->
                 if (st == ShizukuStatus.PERMISSION_REQUIRED || st == ShizukuStatus.DISABLED) {
-                    clearShizukuDerivedCaches()
-                    emitSnapshotWithCurrentShizukuCaches(st)
+                    val shouldRefreshWidgets: Boolean
+                    synchronized(stateLock) {
+                        shouldRefreshWidgets = hasCachedPrivilegedDataLocked()
+                        clearShizukuDerivedCachesLocked()
+                        _liveSnapshot.value = mergePublicAndShizukuLocked(
+                            base = latestPublicBase,
+                            publicThermalStatus = latestPublicThermalStatus,
+                            nowElapsed = clockElapsedMs(),
+                            statusOverride = st
+                        )
+                    }
+                    if (shouldRefreshWidgets) {
+                        repoScope.launch { runCatching { onRefreshWidgets() } }
+                    }
                 }
             }
         }
@@ -226,97 +386,170 @@ class TelemetryRepository(
         activeTab.set(tab.coerceIn(0, 3))
     }
 
+    suspend fun setShizukuEnabledPreference(enabled: Boolean) {
+        applyShizukuEnabled(enabled)
+        prefs.setShizukuEnabled(enabled)
+    }
+
     private fun applyShizukuEnabled(enabled: Boolean) {
-        val changed = (isShizukuEnabled != enabled)
-        isShizukuEnabled = enabled
-        shizuku.setPolicyEnabled(enabled)
-        if (!enabled) {
-            clearShizukuDerivedCaches()
-            emitSnapshotWithCurrentShizukuCaches(ShizukuStatus.DISABLED)
-        } else if (changed) {
-            emitSnapshotWithCurrentShizukuCaches(shizuku.status.value)
-        }
-    }
-
-    private fun clearShizukuDerivedCaches() {
+        val wasEnabled: Boolean
+        val hadPrivData: Boolean
         synchronized(stateLock) {
-            lastCommandElapsedMs.clear()
-            cachedBreakdown = GlobalPowerBreakdown()
-            cachedAppDrain = emptyList()
-            cachedThermalSensors = emptyList()
-            cachedCooling = emptyList()
-            cachedCpuPct = null
-            cachedCpuElapsedMs = 0L
-            cachedCpuProcs = emptyList()
-            cachedMemProcs = emptyList()
-            cachedBluetooth = emptyList()
-            cachedThermalStatus = null
-            cachedThermalElapsedMs = 0L
+            wasEnabled = isShizukuEnabled
+            hadPrivData = hasCachedPrivilegedDataLocked()
+            isShizukuEnabled = enabled
+            if (!enabled) {
+                clearShizukuDerivedCachesLocked()
+            }
+        }
+        shizuku.setPolicyEnabled(enabled)
+        synchronized(stateLock) {
+            _liveSnapshot.value = mergePublicAndShizukuLocked(
+                base = latestPublicBase,
+                publicThermalStatus = latestPublicThermalStatus,
+                nowElapsed = clockElapsedMs(),
+                statusOverride = if (!enabled) ShizukuStatus.DISABLED else shizuku.status.value
+            )
+        }
+        if (!enabled && (wasEnabled || hadPrivData)) {
+            repoScope.launch { runCatching { onRefreshWidgets() } }
         }
     }
 
-    private fun emitSnapshotWithCurrentShizukuCaches(statusOverride: ShizukuStatus? = null) {
-        val nowElapsed = SystemClock.elapsedRealtime()
-        val base = _liveSnapshot.value
-        val updated = applyShizukuCachesToSnapshot(
-            base = base,
-            publicThermalStatus = base.thermalStatus.takeIf { statusOverride == ShizukuStatus.CONNECTED } ?: 0,
-            nowElapsed = nowElapsed,
-            statusOverride = statusOverride
-        )
-        _liveSnapshot.value = updated
+    private fun hasCachedPrivilegedDataLocked(): Boolean =
+        cachedAppDrain.isNotEmpty() ||
+            cachedBreakdown.hasPowerSection ||
+            cachedThermalSensors.isNotEmpty() ||
+            cachedCooling.isNotEmpty() ||
+            cachedCpuPct != null ||
+            cachedCpuProcs.isNotEmpty() ||
+            cachedMemProcs.isNotEmpty() ||
+            cachedBluetooth.isNotEmpty() ||
+            cachedThermalStatus != null
+
+    private fun clearShizukuDerivedCachesLocked() {
+        lastCommandElapsedMs.clear()
+        uidLabelCache.clear()
+        cachedBreakdown = GlobalPowerBreakdown()
+        cachedBreakdownElapsedMs = 0L
+        cachedAppDrain = emptyList()
+        cachedAppDrainElapsedMs = 0L
+        cachedThermalSensors = emptyList()
+        cachedCooling = emptyList()
+        cachedThermalStatus = null
+        cachedThermalElapsedMs = 0L
+        cachedCpuPct = null
+        cachedCpuProcs = emptyList()
+        cachedCpuElapsedMs = 0L
+        cachedMemProcs = emptyList()
+        cachedMemProcsElapsedMs = 0L
+        cachedBluetooth = emptyList()
+        cachedBluetoothElapsedMs = 0L
     }
 
-    private fun applyShizukuCachesToSnapshot(
+    private fun isFresh(tsMs: Long, nowElapsed: Long, ttlMs: Long): Boolean =
+        tsMs > 0L && (nowElapsed - tsMs) in 0..ttlMs
+
+    private fun mergePublicAndShizukuLocked(
         base: LiveTelemetrySnapshot,
         publicThermalStatus: Int,
         nowElapsed: Long,
         statusOverride: ShizukuStatus? = null
-    ): LiveTelemetrySnapshot = synchronized(stateLock) {
-        val freshThermal = cachedThermalStatus?.takeIf {
-            cachedThermalElapsedMs > 0L && (nowElapsed - cachedThermalElapsedMs) <= STALE_SHIZUKU_CACHE_MS
-        }
-        val freshCpu = cachedCpuPct?.takeIf {
-            cachedCpuElapsedMs > 0L && (nowElapsed - cachedCpuElapsedMs) <= STALE_SHIZUKU_CACHE_MS
-        }
-        val effectiveThermal = if (freshThermal != null) maxOf(publicThermalStatus, freshThermal) else publicThermalStatus
-        val selfUid = Process.myUid()
-        val selfAppEntry = cachedAppDrain.firstOrNull { it.isSelf || it.uid == selfUid }
-        val designCap = cachedBreakdown.capacityMah.takeIf { it > 1000.0 } ?: base.battery.designCapacityMah
+    ): LiveTelemetrySnapshot {
+        val st = statusOverride ?: shizuku.status.value
+        val allowPrivileged = isShizukuEnabled &&
+            shizuku.isPolicyEnabled &&
+            st != ShizukuStatus.DISABLED &&
+            st != ShizukuStatus.PERMISSION_REQUIRED &&
+            shizuku.isUsablePermission()
 
-        base.copy(
-            shizukuStatus = statusOverride ?: shizuku.status.value,
+        if (!allowPrivileged) {
+            return base.copy(
+                shizukuStatus = st,
+                globalBreakdown = GlobalPowerBreakdown(),
+                topAppDrain = emptyList(),
+                cpuLoadPct = 0.0,
+                measuredCpuLoadPct = null,
+                topCpuProcesses = emptyList(),
+                topMemoryProcesses = emptyList(),
+                thermalStatus = publicThermalStatus,
+                thermalSensors = emptyList(),
+                coolingDevices = emptyList(),
+                bluetoothDevices = emptyList(),
+                selfMonitor = base.selfMonitor.copy(
+                    selfBatteryMah = null,
+                    selfAppDrainSharePct = null,
+                    selfDeviceDrainSharePct = null,
+                    shizukuCommandsRun = shizuku.commandsRun,
+                    shizukuBinds = shizuku.bindsCount,
+                    shizukuUnbinds = shizuku.unbindsCount,
+                    shizukuFailures = shizuku.failuresCount,
+                    lastAcquireMs = lastAcquireMs,
+                    lastPersistMs = lastPersistDurationMs,
+                    lastDiagMs = lastDiagDurationMs
+                )
+            )
+        }
+
+        val thermalFresh = isFresh(cachedThermalElapsedMs, nowElapsed, STALE_FAST_DIAG_MS)
+        val cpuFresh = isFresh(cachedCpuElapsedMs, nowElapsed, STALE_FAST_DIAG_MS)
+        val memFresh = isFresh(cachedMemProcsElapsedMs, nowElapsed, STALE_FAST_DIAG_MS)
+        val breakdownFresh = isFresh(cachedBreakdownElapsedMs, nowElapsed, STALE_HEAVY_DIAG_MS)
+        val appsFresh = isFresh(cachedAppDrainElapsedMs, nowElapsed, STALE_HEAVY_DIAG_MS)
+        val btFresh = isFresh(cachedBluetoothElapsedMs, nowElapsed, STALE_HEAVY_DIAG_MS)
+
+        val effectiveBreakdown = if (breakdownFresh) cachedBreakdown else GlobalPowerBreakdown()
+        val effectiveApps = if (appsFresh) cachedAppDrain else emptyList()
+        val freshCpu = if (cpuFresh) cachedCpuPct else null
+        val freshThermal = if (thermalFresh) cachedThermalStatus else null
+        val effectiveThermal = if (freshThermal != null) maxOf(publicThermalStatus, freshThermal) else publicThermalStatus
+
+        val selfUid = myUidProvider()
+        val selfAppEntry = effectiveApps.firstOrNull { it.isSelf || it.uid == selfUid }
+        val designCap = effectiveBreakdown.capacityMah.takeIf { it > 1000.0 } ?: base.battery.designCapacityMah
+
+        return base.copy(
+            shizukuStatus = st,
             battery = base.battery.copy(designCapacityMah = designCap),
-            globalBreakdown = cachedBreakdown,
-            topAppDrain = cachedAppDrain,
+            globalBreakdown = effectiveBreakdown,
+            topAppDrain = effectiveApps,
             cpuLoadPct = freshCpu ?: 0.0,
             measuredCpuLoadPct = freshCpu,
-            topCpuProcesses = cachedCpuProcs,
-            topMemoryProcesses = cachedMemProcs,
+            topCpuProcesses = if (cpuFresh) cachedCpuProcs else emptyList(),
+            topMemoryProcesses = if (memFresh) cachedMemProcs else emptyList(),
             thermalStatus = effectiveThermal,
-            thermalSensors = cachedThermalSensors,
-            coolingDevices = cachedCooling,
-            bluetoothDevices = cachedBluetooth,
+            thermalSensors = if (thermalFresh) cachedThermalSensors else emptyList(),
+            coolingDevices = if (thermalFresh) cachedCooling else emptyList(),
+            bluetoothDevices = if (btFresh) cachedBluetooth else emptyList(),
             selfMonitor = base.selfMonitor.copy(
                 selfBatteryMah = selfAppEntry?.totalMah,
-                selfBatterySharePct = selfAppEntry?.sharePct,
-                shizukuCommandsRun = shizuku.commandsRun
+                selfAppDrainSharePct = selfAppEntry?.sharePct,
+                selfDeviceDrainSharePct = selfAppEntry?.deviceSharePct,
+                shizukuCommandsRun = shizuku.commandsRun,
+                shizukuBinds = shizuku.bindsCount,
+                shizukuUnbinds = shizuku.unbindsCount,
+                shizukuFailures = shizuku.failuresCount,
+                lastAcquireMs = lastAcquireMs,
+                lastPersistMs = lastPersistDurationMs,
+                lastDiagMs = lastDiagDurationMs
             )
         )
     }
 
     /**
-     * Returns the latest cached snapshot immediately if it is younger than maxAgeMs,
-     * checking monotonic age strictly inside collectMutex so concurrent widget updates
-     * share a single fresh sample.
+     * Returns the latest cached snapshot immediately if it is younger than maxAgeMs or if
+     * FOREGROUND_ONLY policy forbids background widget refreshes.
      */
     suspend fun collectSampleIfStale(
         maxAgeMs: Long = 20_000L,
         isBackground: Boolean = true
     ): LiveTelemetrySnapshot = withContext(Dispatchers.IO) {
-        withTimeoutOrNull(750L) { prefsLoaded.await() }
+        withTimeoutOrNull(100L) { prefsInitAttemptDone.await() }
         collectMutex.withLock {
-            val nowElapsed = SystemClock.elapsedRealtime()
+            if (isBackground && currentPollingProfile == PollingProfile.FOREGROUND_ONLY && lastSampleElapsedMs > 0L) {
+                return@withContext _liveSnapshot.value
+            }
+            val nowElapsed = clockElapsedMs()
             val age = nowElapsed - lastSampleElapsedMs
             if (lastSampleElapsedMs > 0L && age in 0..maxAgeMs) {
                 return@withContext _liveSnapshot.value
@@ -335,16 +568,20 @@ class TelemetryRepository(
         persistToDb: Boolean = true,
         isBackground: Boolean = false
     ): LiveTelemetrySnapshot = withContext(Dispatchers.IO) {
-        withTimeoutOrNull(750L) { prefsLoaded.await() }
-        val snap = collectMutex.withLock {
+        withTimeoutOrNull(100L) { prefsInitAttemptDone.await() }
+        collectMutex.withLock {
             collectSampleLocked(
                 forceDeepShizuku = forceDeepShizuku,
                 persistToDb = persistToDb,
                 isBackground = isBackground,
-                startElapsed = SystemClock.elapsedRealtime()
+                startElapsed = clockElapsedMs()
             )
         }
-        snap
+    }
+
+    suspend fun awaitActiveDiagnostics(timeoutMs: Long = DIAG_BATCH_TIMEOUT_MS) {
+        val job = synchronized(diagDispatchLock) { activeDiagJob } ?: return
+        withTimeoutOrNull(timeoutMs) { job.join() }
     }
 
     private suspend fun collectSampleLocked(
@@ -353,26 +590,33 @@ class TelemetryRepository(
         isBackground: Boolean,
         startElapsed: Long
     ): LiveTelemetrySnapshot {
-        val nowWall = System.currentTimeMillis()
-        val battery = publicCollectors.readBattery()
-        val railResult = publicCollectors.readPowerMonitors(forceRefresh = forceDeepShizuku)
-        val (publicThermalStatus, thermalHeadroom) = publicCollectors.readThermalHeadroom()
-        val (cpuHeadroom, gpuHeadroom) = publicCollectors.readHeadroomUtilization()
-        val memory = publicCollectors.readMemory()
-        val storage = publicCollectors.readStorage()
-        val network = publicCollectors.readNetwork()
+        val nowWall = clockWallMs()
+        val battery = publicSource.readBattery()
+        val railResult = publicSource.readPowerMonitors(forceRefresh = forceDeepShizuku)
+        val (publicThermalStatus, thermalHeadroom) = publicSource.readThermalHeadroom()
+        val (cpuHeadroom, gpuHeadroom) = publicSource.readHeadroomUtilization()
+        val memory = publicSource.readMemory()
+        val storage = publicSource.readStorage()
+        val network = publicSource.readNetwork()
 
         val activeWidgets = getAllActiveWidgetIds(forceRefresh = false)
         val widgetModules = refreshWidgetModulesIfNeeded(activeWidgets)
-        val (selfCpuMs, selfWakeMs) = publicCollectors.readSelfHealthStats(forceRefresh = forceDeepShizuku)
+        val selfHealth = publicSource.readSelfHealthStats(forceRefresh = forceDeepShizuku)
+        lastAcquireMs = (clockElapsedMs() - startElapsed).coerceAtLeast(0L)
 
         val selfSnapshotBase = SelfMonitorSnapshot(
-            elapsedCpuMs = Process.getElapsedCpuTime(),
-            healthSnapshotCpuMs = selfCpuMs,
-            healthSnapshotWakelockMs = selfWakeMs,
+            processCpuMs = selfHealth.processCpuMs,
+            uidCpuMs = selfHealth.uidCpuMs,
+            uidWakelockMs = selfHealth.uidWakelockMs,
             totalSamplesLogged = cachedTotalSamples.coerceAtLeast(0L),
             avgSampleDurationMs = cachedAvgDurationMs,
+            lastAcquireMs = lastAcquireMs,
+            lastPersistMs = lastPersistDurationMs,
+            lastDiagMs = lastDiagDurationMs,
             shizukuCommandsRun = shizuku.commandsRun,
+            shizukuBinds = shizuku.bindsCount,
+            shizukuUnbinds = shizuku.unbindsCount,
+            shizukuFailures = shizuku.failuresCount,
             dbSizeKb = cachedDbSizeKb,
             activeWidgetCount = activeWidgets.size
         )
@@ -392,10 +636,25 @@ class TelemetryRepository(
             thermalHeadroom = thermalHeadroom,
             selfMonitor = selfSnapshotBase,
             railsWarmingUp = railResult.isWarmingUp,
-            railsIntervalSec = railResult.intervalSec
+            railsIntervalSec = railResult.intervalSec,
+            railsAreConsumerEstimates = railResult.usingConsumerFallback
         )
 
-        // Dispatch Shizuku deep diagnostics separately so public readings never stall on IPC
+        // Publish public fields immediately BEFORE any Shizuku diagnostic or Room write
+        val immediateSnapshot = synchronized(stateLock) {
+            latestPublicBase = baseSnapshot
+            latestPublicThermalStatus = publicThermalStatus
+            mergePublicAndShizukuLocked(
+                base = baseSnapshot,
+                publicThermalStatus = publicThermalStatus,
+                nowElapsed = clockElapsedMs()
+            ).also {
+                lastSampleElapsedMs = clockElapsedMs()
+                _liveSnapshot.value = it
+            }
+        }
+
+        // Dispatch single-flight Shizuku diagnostics completely outside collectMutex
         if (isShizukuEnabled) {
             val planned = DiagnosticDemandPlanner.planCommands(
                 isBackground = isBackground,
@@ -408,119 +667,166 @@ class TelemetryRepository(
                 lastRunElapsedMs = lastCommandElapsedMs
             )
             if (planned.isNotEmpty()) {
-                val batchGen = shizuku.currentGeneration
-                if (forceDeepShizuku || isBackground) {
-                    withTimeoutOrNull(DIAG_BATCH_TIMEOUT_MS) {
-                        shizukuDiagMutex.withLock {
-                            runShizukuCommands(planned, batchGen, startElapsed)
-                        }
-                    }
-                } else if (shizukuDiagMutex.tryLock()) {
-                    repoScope.launch {
-                        try {
-                            runShizukuCommands(planned, batchGen, SystemClock.elapsedRealtime())
-                        } finally {
-                            shizukuDiagMutex.unlock()
-                        }
-                    }
-                }
+                dispatchDiagnosticsSingleFlight(
+                    isBackground = isBackground,
+                    forceDeep = forceDeepShizuku,
+                    isScreenOn = battery.isScreenOn,
+                    widgetModules = widgetModules
+                )
             } else {
                 shizuku.refreshStatus()
             }
-        } else {
-            shizuku.setPolicyEnabled(false)
         }
 
-        val finalSnapshot = applyShizukuCachesToSnapshot(
-            base = baseSnapshot,
-            publicThermalStatus = publicThermalStatus,
-            nowElapsed = SystemClock.elapsedRealtime()
-        )
-
-        // Publish sample immediately before optional Room write; time the full pass including DB write
-        val shouldPersist = persistToDb && (isBackground || (nowWall - lastPersistMs) >= PERSIST_INTERVAL_MS)
+        val shouldPersist = persistToDb && (isBackground || (nowWall - lastPersistWallMs) >= PERSIST_INTERVAL_MS)
         if (shouldPersist) {
-            lastPersistMs = nowWall
-            val skinTemp = finalSnapshot.thermalSensors.firstOrNull { it.rawName == "VIRTUAL-SKIN" }?.tempC
+            lastPersistWallMs = nowWall
+            val skinTemp = immediateSnapshot.thermalSensors.firstOrNull { it.rawName == "VIRTUAL-SKIN" }?.tempC
                 ?: battery.tempC
-            val socTemp = finalSnapshot.thermalSensors.firstOrNull { it.rawName == "soc_therm" }?.tempC
-                ?: finalSnapshot.thermalSensors.firstOrNull { it.rawName == "BIG" }?.tempC
+            val socTemp = immediateSnapshot.thermalSensors.firstOrNull { it.rawName == "soc_therm" }?.tempC
+                ?: immediateSnapshot.thermalSensors.firstOrNull { it.rawName == "BIG" }?.tempC
                 ?: battery.tempC
 
-            val pruneCutoff = if (nowWall - lastPruneMs > PRUNE_INTERVAL_MS) {
-                lastPruneMs = nowWall
+            val pruneCutoff = if (nowWall - lastPruneWallMs > PRUNE_INTERVAL_MS) {
+                lastPruneWallMs = nowWall
                 nowWall - RETENTION_MS
             } else {
                 null
             }
 
-            val durationMs = (SystemClock.elapsedRealtime() - startElapsed).coerceAtLeast(1L)
-            dao.recordSampleBundle(
+            val persistStartElapsed = clockElapsedMs()
+            historyStore.recordSampleAndSelfMetric(
                 sample = TelemetrySampleEntity(
                     timestampMs = nowWall,
-                    batteryLevelPct = finalSnapshot.battery.levelPct,
-                    voltageMv = finalSnapshot.battery.voltageMv,
-                    currentUa = finalSnapshot.battery.currentUa,
-                    powerMw = finalSnapshot.battery.powerMw,
-                    batteryTempC = finalSnapshot.battery.tempC,
-                    isCharging = finalSnapshot.battery.isCharging,
-                    isScreenOn = finalSnapshot.battery.isScreenOn,
-                    cpuLoadPct = finalSnapshot.measuredCpuLoadPct ?: 0.0,
-                    ramUsedMb = finalSnapshot.memory.usedMb,
-                    ramTotalMb = finalSnapshot.memory.totalMb,
-                    rxBytesPerSec = finalSnapshot.network.rxBytesPerSec,
-                    txBytesPerSec = finalSnapshot.network.txBytesPerSec,
+                    batteryLevelPct = immediateSnapshot.battery.levelPct,
+                    voltageMv = immediateSnapshot.battery.voltageMv,
+                    currentUa = immediateSnapshot.battery.currentUa,
+                    powerMw = immediateSnapshot.battery.powerMw,
+                    batteryTempC = immediateSnapshot.battery.tempC,
+                    isCharging = immediateSnapshot.battery.isCharging,
+                    isScreenOn = immediateSnapshot.battery.isScreenOn,
+                    cpuLoadPct = immediateSnapshot.measuredCpuLoadPct ?: 0.0,
+                    ramUsedMb = immediateSnapshot.memory.usedMb,
+                    ramTotalMb = immediateSnapshot.memory.totalMb,
+                    rxBytesPerSec = immediateSnapshot.network.rxBytesPerSec,
+                    txBytesPerSec = immediateSnapshot.network.txBytesPerSec,
                     skinTempC = skinTemp,
                     socTempC = socTemp,
-                    thermalStatus = finalSnapshot.thermalStatus
+                    thermalStatus = immediateSnapshot.thermalStatus,
+                    currentValid = immediateSnapshot.battery.currentAvailable,
+                    cpuValid = immediateSnapshot.measuredCpuLoadPct != null
                 ),
-                selfMetric = SelfMetricEntity(
-                    timestampMs = nowWall,
-                    sampleDurationMs = durationMs,
-                    elapsedCpuMs = selfCpuMs,
-                    shizukuCommandsTotal = shizuku.commandsRun,
-                    selfBatteryMah = finalSnapshot.selfMonitor.selfBatteryMah
-                ),
-                pruneCutoffMs = pruneCutoff
+                pruneCutoffMs = pruneCutoff,
+                buildSelfMetric = {
+                    val totalWithDbMs = (clockElapsedMs() - startElapsed).coerceAtLeast(1L)
+                    SelfMetricEntity(
+                        timestampMs = nowWall,
+                        sampleDurationMs = totalWithDbMs,
+                        elapsedCpuMs = selfHealth.processCpuMs,
+                        shizukuCommandsTotal = shizuku.commandsRun,
+                        selfBatteryMah = immediateSnapshot.selfMonitor.selfBatteryMah
+                    )
+                }
             )
+            lastPersistDurationMs = (clockElapsedMs() - persistStartElapsed).coerceAtLeast(0L)
             dbWriteVersion.incrementAndGet()
             aggregatedCache.clear()
         }
 
         if (shouldPersist || cachedTotalSamples < 0L) {
-            cachedTotalSamples = dao.getTotalSampleCount()
-            val totalDurationMs = (SystemClock.elapsedRealtime() - startElapsed).coerceAtLeast(1L)
-            cachedAvgDurationMs = dao.getAvgSampleDurationMs() ?: totalDurationMs.toDouble()
-            val dbFile = context.getDatabasePath(PixelStatsDatabase.DB_NAME)
-            cachedDbSizeKb = if (dbFile.exists()) dbFile.length() / 1024L else 0L
+            cachedTotalSamples = historyStore.getTotalSampleCount()
+            val totalDurationMs = (clockElapsedMs() - startElapsed).coerceAtLeast(1L)
+            cachedAvgDurationMs = historyStore.getAvgSampleDurationMs() ?: totalDurationMs.toDouble()
+            cachedDbSizeKb = historyStore.getDatabaseSizeKb()
         }
 
-        val published = finalSnapshot.copy(
-            selfMonitor = finalSnapshot.selfMonitor.copy(
-                totalSamplesLogged = cachedTotalSamples.coerceAtLeast(0L),
-                avgSampleDurationMs = cachedAvgDurationMs,
-                dbSizeKb = cachedDbSizeKb,
-                shizukuCommandsRun = shizuku.commandsRun,
-                activeWidgetCount = activeWidgets.size
+        // Re-merge under stateLock after Room suspension so a disable/revoke is NEVER overwritten
+        return synchronized(stateLock) {
+            latestPublicBase = latestPublicBase.copy(
+                selfMonitor = latestPublicBase.selfMonitor.copy(
+                    totalSamplesLogged = cachedTotalSamples.coerceAtLeast(0L),
+                    avgSampleDurationMs = cachedAvgDurationMs,
+                    dbSizeKb = cachedDbSizeKb,
+                    activeWidgetCount = activeWidgets.size,
+                    lastAcquireMs = lastAcquireMs,
+                    lastPersistMs = lastPersistDurationMs,
+                    lastDiagMs = lastDiagDurationMs
+                )
             )
-        )
-        lastSampleElapsedMs = SystemClock.elapsedRealtime()
-        _liveSnapshot.value = published
-        return published
+            mergePublicAndShizukuLocked(
+                base = latestPublicBase,
+                publicThermalStatus = latestPublicThermalStatus,
+                nowElapsed = clockElapsedMs()
+            ).also {
+                lastSampleElapsedMs = clockElapsedMs()
+                _liveSnapshot.value = it
+            }
+        }
+    }
+
+    private fun dispatchDiagnosticsSingleFlight(
+        isBackground: Boolean,
+        forceDeep: Boolean,
+        isScreenOn: Boolean,
+        widgetModules: Set<TelemetryModule>
+    ) {
+        synchronized(diagDispatchLock) {
+            if (activeDiagJob?.isActive == true) {
+                if (forceDeep) {
+                    pendingForceDiag.set(true)
+                    pendingDiagBackground = isBackground
+                }
+                return
+            }
+            activeDiagJob = repoScope.launch {
+                try {
+                    var runBg = isBackground
+                    var runForce = forceDeep
+                    while (true) {
+                        val batchStart = clockElapsedMs()
+                        val batchGen = shizuku.currentGeneration
+                        val commands = DiagnosticDemandPlanner.planCommands(
+                            isBackground = runBg,
+                            activeTab = activeTab.get(),
+                            placedWidgetModules = widgetModules,
+                            profile = currentPollingProfile,
+                            isScreenOn = isScreenOn,
+                            forceDeep = runForce,
+                            nowElapsedMs = batchStart,
+                            lastRunElapsedMs = lastCommandElapsedMs
+                        )
+                        if (commands.isNotEmpty() && isShizukuEnabled) {
+                            withTimeoutOrNull(DIAG_BATCH_TIMEOUT_MS) {
+                                runShizukuCommands(commands, batchGen)
+                            }
+                            lastDiagDurationMs = (clockElapsedMs() - batchStart).coerceAtLeast(0L)
+                        }
+                        if (pendingForceDiag.compareAndSet(true, false) && isShizukuEnabled) {
+                            runForce = true
+                            runBg = pendingDiagBackground
+                        } else {
+                            break
+                        }
+                    }
+                } finally {
+                    synchronized(diagDispatchLock) {
+                        activeDiagJob = null
+                    }
+                }
+            }
+        }
     }
 
     private suspend fun runShizukuCommands(
         commands: Set<DiagnosticCommand>,
-        batchGen: Long,
-        nowElapsed: Long
+        batchGen: Long
     ) {
         if (!isShizukuEnabled || shizuku.currentGeneration != batchGen) return
         if (!shizuku.ensureConnected()) return
-        if (!isShizukuEnabled || shizuku.currentGeneration != batchGen) return
+        if (!isShizukuEnabled || !shizuku.canPublishForGeneration(batchGen)) return
 
-        var updatedAny = false
         for (cmd in commands) {
-            if (!isShizukuEnabled || shizuku.currentGeneration != batchGen) return
+            if (!isShizukuEnabled || !shizuku.canPublishForGeneration(batchGen)) return
             val maxBytes = when (cmd) {
                 DiagnosticCommand.BATTERYSTATS_CHARGED -> 256 * 1024
                 DiagnosticCommand.PS_MEMORY -> 64 * 1024
@@ -529,140 +835,180 @@ class TelemetryRepository(
                 DiagnosticCommand.BLUETOOTH_MANAGER -> 96 * 1024
             }
             val raw = shizuku.exec(cmd, maxBytes, expectedGeneration = batchGen) ?: continue
-            if (!isShizukuEnabled || shizuku.currentGeneration != batchGen) return
-            val completedAt = SystemClock.elapsedRealtime()
-            lastCommandElapsedMs[cmd] = completedAt
+            if (!isShizukuEnabled || !shizuku.canPublishForGeneration(batchGen)) return
 
             when (cmd) {
                 DiagnosticCommand.THERMAL_SERVICE -> {
                     val parsed = DumpsysParsers.parseThermalService(raw)
+                    if (parsed.quality == DumpsysParsers.ParseQuality.FAILED ||
+                        parsed.quality == DumpsysParsers.ParseQuality.UNAVAILABLE
+                    ) continue
+                    val completedAt = clockElapsedMs()
                     synchronized(stateLock) {
+                        if (!isShizukuEnabled || !shizuku.canPublishForGeneration(batchGen)) return
+                        lastCommandElapsedMs[cmd] = completedAt
                         cachedThermalStatus = parsed.thermalStatus
-                        cachedThermalElapsedMs = completedAt
                         cachedThermalSensors = parsed.sensors
                         cachedCooling = parsed.coolingDevices
+                        cachedThermalElapsedMs = completedAt
+                        _liveSnapshot.value = mergePublicAndShizukuLocked(
+                            base = latestPublicBase,
+                            publicThermalStatus = latestPublicThermalStatus,
+                            nowElapsed = completedAt
+                        )
                     }
-                    updatedAny = true
                 }
+
                 DiagnosticCommand.CPUINFO -> {
                     val parsed = DumpsysParsers.parseCpuInfo(raw)
+                    if (parsed.quality == DumpsysParsers.ParseQuality.FAILED ||
+                        parsed.quality == DumpsysParsers.ParseQuality.UNAVAILABLE
+                    ) continue
+                    val completedAt = clockElapsedMs()
                     synchronized(stateLock) {
+                        if (!isShizukuEnabled || !shizuku.canPublishForGeneration(batchGen)) return
+                        lastCommandElapsedMs[cmd] = completedAt
                         cachedCpuPct = parsed.totalCpuPct
-                        cachedCpuElapsedMs = completedAt
                         cachedCpuProcs = parsed.topProcesses
+                        cachedCpuElapsedMs = completedAt
+                        _liveSnapshot.value = mergePublicAndShizukuLocked(
+                            base = latestPublicBase,
+                            publicThermalStatus = latestPublicThermalStatus,
+                            nowElapsed = completedAt
+                        )
                     }
-                    updatedAny = true
                 }
+
                 DiagnosticCommand.PS_MEMORY -> {
                     val parsed = DumpsysParsers.parsePsMemoryProcesses(raw)
+                    if (parsed.isEmpty()) continue
+                    val completedAt = clockElapsedMs()
                     synchronized(stateLock) {
+                        if (!isShizukuEnabled || !shizuku.canPublishForGeneration(batchGen)) return
+                        lastCommandElapsedMs[cmd] = completedAt
                         cachedMemProcs = parsed
+                        cachedMemProcsElapsedMs = completedAt
+                        _liveSnapshot.value = mergePublicAndShizukuLocked(
+                            base = latestPublicBase,
+                            publicThermalStatus = latestPublicThermalStatus,
+                            nowElapsed = completedAt
+                        )
                     }
-                    updatedAny = true
                 }
+
                 DiagnosticCommand.BATTERYSTATS_CHARGED -> {
-                    val selfUid = Process.myUid()
+                    val selfUid = myUidProvider()
+                    val resolvedLabels = HashMap<Int, Pair<String, String>>()
                     val parsed = DumpsysParsers.parseBatteryStats(
                         raw = raw,
                         selfUid = selfUid,
-                        uidResolver = { uid -> resolveUidLabel(uid) }
+                        uidResolver = { uid ->
+                            resolvedLabels[uid] ?: synchronized(stateLock) { uidLabelCache[uid] }
+                                ?: uidLabelResolver(uid).also { resolvedLabels[uid] = it }
+                        }
                     )
+                    if (parsed.quality == DumpsysParsers.ParseQuality.FAILED ||
+                        parsed.quality == DumpsysParsers.ParseQuality.UNAVAILABLE
+                    ) continue
+                    val completedAt = clockElapsedMs()
                     synchronized(stateLock) {
+                        if (!isShizukuEnabled || !shizuku.canPublishForGeneration(batchGen)) return
+                        if (uidLabelCache.size + resolvedLabels.size > 512) {
+                            uidLabelCache.clear()
+                        }
+                        uidLabelCache.putAll(resolvedLabels)
+                        lastCommandElapsedMs[cmd] = completedAt
                         cachedBreakdown = parsed.breakdown
+                        cachedBreakdownElapsedMs = completedAt
                         cachedAppDrain = parsed.appEntries
+                        cachedAppDrainElapsedMs = completedAt
+                        _liveSnapshot.value = mergePublicAndShizukuLocked(
+                            base = latestPublicBase,
+                            publicThermalStatus = latestPublicThermalStatus,
+                            nowElapsed = completedAt
+                        )
                     }
-                    updatedAny = true
                 }
+
                 DiagnosticCommand.BLUETOOTH_MANAGER -> {
                     val parsed = DumpsysParsers.parseBluetoothBattery(raw)
+                    val completedAt = clockElapsedMs()
                     synchronized(stateLock) {
+                        if (!isShizukuEnabled || !shizuku.canPublishForGeneration(batchGen)) return
+                        lastCommandElapsedMs[cmd] = completedAt
                         cachedBluetooth = parsed
+                        cachedBluetoothElapsedMs = completedAt
+                        _liveSnapshot.value = mergePublicAndShizukuLocked(
+                            base = latestPublicBase,
+                            publicThermalStatus = latestPublicThermalStatus,
+                            nowElapsed = completedAt
+                        )
                     }
-                    updatedAny = true
                 }
             }
-        }
-
-        if (updatedAny && isShizukuEnabled && shizuku.currentGeneration == batchGen) {
-            val base = _liveSnapshot.value
-            _liveSnapshot.value = applyShizukuCachesToSnapshot(
-                base = base,
-                publicThermalStatus = base.thermalStatus,
-                nowElapsed = maxOf(nowElapsed, SystemClock.elapsedRealtime())
-            )
         }
     }
 
     suspend fun getAggregatedStats(window: TimeWindow, maxPoints: Int = 36): AggregatedStats =
         withContext(Dispatchers.IO) {
             val cacheKey = window to maxPoints
-            val nowElapsed = SystemClock.elapsedRealtime()
-            val curVersion = dbWriteVersion.get()
+            val nowElapsed = clockElapsedMs()
+            val startVersion = dbWriteVersion.get()
             aggregatedCache[cacheKey]?.let { entry ->
-                if (entry.dbVersion == curVersion &&
+                if (entry.dbVersion == startVersion &&
                     (nowElapsed - entry.cachedAtElapsedMs) in 0..AGGREGATION_CACHE_MS
                 ) {
                     return@withContext entry.stats
                 }
             }
 
+            val flightKey = Triple(window, maxPoints, startVersion)
             val deferred = aggFlightMutex.withLock {
-                inFlightAggs[cacheKey]?.takeIf { it.isActive } ?: repoScope.async {
-                    val nowWall = System.currentTimeMillis()
-                    var isFallbackSinceCharge = false
-                    val sinceMs = when (window) {
-                        TimeWindow.SINCE_CHARGE -> {
-                            val lastChargeTs = dao.getLastChargingTimestamp()
-                            if (lastChargeTs != null) {
-                                lastChargeTs
-                            } else {
-                                isFallbackSinceCharge = true
-                                nowWall - 24 * 60 * 60_000L
-                            }
-                        }
-                        else -> nowWall - (window.durationMs ?: 60 * 60_000L)
-                    }
-                    val samples = dao.getSamplesSince(sinceMs)
-                    val selfMetrics = dao.getSelfMetricsSince(sinceMs)
+                inFlightAggs[flightKey]?.takeIf { it.isActive } ?: repoScope.async {
+                    val nowWall = clockWallMs()
+                    val history = historyStore.getWindowHistorySnapshot(window, nowWall)
                     val capacity = _liveSnapshot.value.battery.designCapacityMah
                     val computed = AggregationEngine.compute(
                         window = window,
-                        samples = samples,
-                        selfMetrics = selfMetrics,
+                        samples = history.samples,
+                        selfMetrics = history.selfMetrics,
                         designCapacityMah = capacity,
                         maxChartPoints = maxPoints,
-                        isFallbackSinceCharge = isFallbackSinceCharge
+                        isFallbackSinceCharge = history.isFallbackSinceCharge
                     )
-                    aggregatedCache[cacheKey] = CachedAgg(
-                        cachedAtElapsedMs = SystemClock.elapsedRealtime(),
-                        dbVersion = dbWriteVersion.get(),
-                        stats = computed
-                    )
+                    // Only populate cache if no newer DB write superseded startVersion
+                    if (dbWriteVersion.get() == startVersion) {
+                        aggregatedCache[cacheKey] = CachedAgg(
+                            cachedAtElapsedMs = clockElapsedMs(),
+                            dbVersion = startVersion,
+                            stats = computed
+                        )
+                    }
                     computed
                 }.also { created ->
-                    inFlightAggs[cacheKey] = created
-                    created.invokeOnCompletion { inFlightAggs.remove(cacheKey, created) }
+                    inFlightAggs[flightKey] = created
+                    created.invokeOnCompletion { inFlightAggs.remove(flightKey, created) }
                 }
             }
             deferred.await()
         }
 
+    fun invalidateWidgetCaches() {
+        lastWidgetIdsCheckMs = 0L
+        lastWidgetModulesCheckMs = 0L
+        cachedWidgetModules = emptySet()
+    }
+
     fun getAllActiveWidgetIds(forceRefresh: Boolean = false): List<Pair<Int, String>> {
-        val nowMs = SystemClock.elapsedRealtime()
-        if (!forceRefresh && lastWidgetsCheckMs > 0L && (nowMs - lastWidgetsCheckMs) < WIDGETS_CACHE_MS) {
+        val nowMs = clockElapsedMs()
+        if (!forceRefresh && lastWidgetIdsCheckMs > 0L && (nowMs - lastWidgetIdsCheckMs) < WIDGETS_CACHE_MS) {
             return cachedActiveWidgets
         }
-        val mgr = AppWidgetManager.getInstance(context)
-        val result = mutableListOf<Pair<Int, String>>()
-        mgr.getAppWidgetIds(ComponentName(context, PixelStatsCompactWidgetReceiver::class.java))
-            .forEach { result += it to "compact" }
-        mgr.getAppWidgetIds(ComponentName(context, PixelStatsMediumWidgetReceiver::class.java))
-            .forEach { result += it to "medium" }
-        mgr.getAppWidgetIds(ComponentName(context, PixelStatsLargeWidgetReceiver::class.java))
-            .forEach { result += it to "large" }
+        val result = activeWidgetsProvider()
         cachedActiveWidgets = result
-        lastWidgetsCheckMs = nowMs
+        lastWidgetIdsCheckMs = nowMs
         if (forceRefresh) {
+            lastWidgetModulesCheckMs = 0L
             cachedWidgetModules = emptySet()
         }
         return result
@@ -671,28 +1017,69 @@ class TelemetryRepository(
     private suspend fun refreshWidgetModulesIfNeeded(activeWidgets: List<Pair<Int, String>>): Set<TelemetryModule> {
         if (activeWidgets.isEmpty()) {
             cachedWidgetModules = emptySet()
+            lastWidgetModulesCheckMs = clockElapsedMs()
             return emptySet()
         }
-        val existing = cachedWidgetModules
-        if (existing.isNotEmpty() && (SystemClock.elapsedRealtime() - lastWidgetsCheckMs) < WIDGETS_CACHE_MS) {
-            return existing
+        val nowMs = clockElapsedMs()
+        if (lastWidgetModulesCheckMs > 0L && (nowMs - lastWidgetModulesCheckMs) < WIDGETS_CACHE_MS) {
+            return cachedWidgetModules
         }
         val mods = linkedSetOf<TelemetryModule>()
         for ((id, sizeClass) in activeWidgets) {
-            val cfg = runCatching { prefs.getWidgetConfig(id, sizeClass) }.getOrNull() ?: continue
-            mods += cfg.primaryModule
-            mods += cfg.secondaryModules
+            val cfg = try {
+                prefs.getWidgetConfig(id, sizeClass)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                null
+            } ?: continue
+            // Plan strictly for modules that are visibly rendered on the widget
+            mods += cfg.displayedModules()
         }
         cachedWidgetModules = mods
+        lastWidgetModulesCheckMs = nowMs
         return mods
     }
 
-    private fun resolveUidLabel(uid: Int): Pair<String, String> {
-        uidLabelCache[uid]?.let { return it }
-        if (uidLabelCache.size > 512) {
-            uidLabelCache.clear()
+    companion object {
+        private const val PERSIST_INTERVAL_MS = 45_000L
+        private const val PRUNE_INTERVAL_MS = 6 * 60 * 60_000L
+        private const val RETENTION_MS = 7L * 24 * 60 * 60_000L
+        private const val AGGREGATION_CACHE_MS = 60_000L
+        private const val WIDGETS_CACHE_MS = 15_000L
+        private const val STALE_FAST_DIAG_MS = 180_000L
+        private const val STALE_HEAVY_DIAG_MS = 20 * 60_000L
+        private const val DIAG_BATCH_TIMEOUT_MS = 6_000L
+
+        private suspend fun refreshAllWidgets(context: Context) {
+            for (action in listOf<suspend () -> Unit>(
+                { PixelStatsCompactWidget().updateAll(context) },
+                { PixelStatsMediumWidget().updateAll(context) },
+                { PixelStatsLargeWidget().updateAll(context) }
+            )) {
+                try {
+                    action()
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
+                    // Best-effort refresh isolated per size class
+                }
+            }
         }
-        val resolved = when (uid) {
+
+        private fun queryActiveWidgetIds(context: Context): List<Pair<Int, String>> {
+            val mgr = AppWidgetManager.getInstance(context)
+            val result = mutableListOf<Pair<Int, String>>()
+            mgr.getAppWidgetIds(ComponentName(context, PixelStatsCompactWidgetReceiver::class.java))
+                .forEach { result += it to "compact" }
+            mgr.getAppWidgetIds(ComponentName(context, PixelStatsMediumWidgetReceiver::class.java))
+                .forEach { result += it to "medium" }
+            mgr.getAppWidgetIds(ComponentName(context, PixelStatsLargeWidgetReceiver::class.java))
+                .forEach { result += it to "large" }
+            return result
+        }
+
+        private fun resolveAndroidUidLabel(context: Context, uid: Int): Pair<String, String> = when (uid) {
             0 -> "android.root" to "Android OS (Root)"
             1000 -> "android.system" to "Android System"
             1001 -> "com.android.phone" to "Phone / Radio"
@@ -701,7 +1088,11 @@ class TelemetryRepository(
             2000 -> "com.android.shell" to "ADB Shell / Shizuku"
             else -> {
                 val pm = context.packageManager
-                val pkgs = pm.getPackagesForUid(uid)
+                val pkgs = try {
+                    pm.getPackagesForUid(uid)
+                } catch (_: Throwable) {
+                    null
+                }
                 val firstPkg = pkgs?.firstOrNull()
                 if (firstPkg != null) {
                     val label = try {
@@ -716,17 +1107,5 @@ class TelemetryRepository(
                 }
             }
         }
-        uidLabelCache[uid] = resolved
-        return resolved
-    }
-
-    companion object {
-        private const val PERSIST_INTERVAL_MS = 45_000L
-        private const val PRUNE_INTERVAL_MS = 6 * 60 * 60_000L
-        private const val RETENTION_MS = 7L * 24 * 60 * 60_000L
-        private const val AGGREGATION_CACHE_MS = 60_000L
-        private const val WIDGETS_CACHE_MS = 15_000L
-        private const val STALE_SHIZUKU_CACHE_MS = 120_000L
-        private const val DIAG_BATCH_TIMEOUT_MS = 6_000L
     }
 }

@@ -215,6 +215,14 @@ data class WidgetConfig(
         fun supportsScreenSplit(sizeClass: String): Boolean =
             sizeClass == "medium" || sizeClass == "large"
 
+        fun supportsTimeWindow(module: TelemetryModule): Boolean = when (module) {
+            TelemetryModule.APP_DRAIN,
+            TelemetryModule.POWER_RAILS,
+            TelemetryModule.STORAGE,
+            TelemetryModule.BLUETOOTH -> false
+            else -> true
+        }
+
         fun sanitize(config: WidgetConfig): WidgetConfig {
             val validCharts = supportedChartTypes(config.sizeClass, config.primaryModule)
             val validAggs = supportedAggregations(config.primaryModule)
@@ -223,6 +231,28 @@ data class WidgetConfig(
             val split = if (supportsScreenSplit(config.sizeClass)) config.showScreenSplit else false
             return config.copy(chartType = chart, aggregation = agg, showScreenSplit = split)
         }
+    }
+
+    fun visibleSecondaryModules(): List<TelemetryModule> {
+        val sanitized = sanitize(this)
+        return when (sanitized.sizeClass) {
+            "medium", "large" -> sanitized.secondaryModules.distinct().take(3)
+            else -> if (sanitized.chartType == WidgetChartType.STAT_GRID) {
+                sanitized.secondaryModules.distinct().take(2)
+            } else {
+                emptyList()
+            }
+        }
+    }
+
+    fun displayedModules(): Set<TelemetryModule> {
+        val sanitized = sanitize(this)
+        val out = linkedSetOf(sanitized.primaryModule)
+        out += sanitized.visibleSecondaryModules()
+        if (sanitized.chartType == WidgetChartType.RAIL_STACK || sanitized.sizeClass == "large") {
+            out += TelemetryModule.POWER_RAILS
+        }
+        return out
     }
 }
 
@@ -275,13 +305,14 @@ data class AppDrainEntry(
     val packageName: String,
     val appLabel: String,
     val totalMah: Double,
-    val sharePct: Double,
+    val sharePct: Double, // % of listed UID app drain
     val cpuMah: Double = 0.0,
     val radioMah: Double = 0.0,
     val wifiMah: Double = 0.0,
     val screenMah: Double = 0.0,
     val wakelockMah: Double = 0.0,
-    val isSelf: Boolean = false
+    val isSelf: Boolean = false,
+    val deviceSharePct: Double? = null // % of computed device drain when > 0
 )
 
 data class GlobalPowerBreakdown(
@@ -292,8 +323,20 @@ data class GlobalPowerBreakdown(
     val screenOnComponents: Map<String, Double> = emptyMap(),
     val screenOffComponents: Map<String, Double> = emptyMap(),
     val hasPowerSection: Boolean = false,
-    val isTruncated: Boolean = false
-)
+    val isTruncated: Boolean = false,
+    val actualDrainMinMah: Double? = null,
+    val actualDrainMaxMah: Double? = null
+) {
+    fun formatActualDrain(): String {
+        val lo = actualDrainMinMah
+        val hi = actualDrainMaxMah
+        return if (lo != null && hi != null && kotlin.math.abs(hi - lo) >= 0.05) {
+            String.format(java.util.Locale.US, "%.1f–%.1f mAh", lo, hi)
+        } else {
+            String.format(java.util.Locale.US, "%.1f mAh", actualDrainMah)
+        }
+    }
+}
 
 data class ThermalSensorReading(
     val rawName: String,
@@ -355,13 +398,20 @@ data class BluetoothDeviceBattery(
 
 data class SelfMonitorSnapshot(
     val selfBatteryMah: Double? = null,
-    val selfBatterySharePct: Double? = null,
-    val elapsedCpuMs: Long = 0L,
-    val healthSnapshotCpuMs: Long = 0L,
-    val healthSnapshotWakelockMs: Long = 0L,
+    val selfAppDrainSharePct: Double? = null,
+    val selfDeviceDrainSharePct: Double? = null,
+    val processCpuMs: Long = 0L,
+    val uidCpuMs: Long? = null,
+    val uidWakelockMs: Long? = null,
     val totalSamplesLogged: Long = 0L,
     val avgSampleDurationMs: Double = 0.0,
+    val lastAcquireMs: Long = 0L,
+    val lastPersistMs: Long = 0L,
+    val lastDiagMs: Long = 0L,
     val shizukuCommandsRun: Long = 0L,
+    val shizukuBinds: Long = 0L,
+    val shizukuUnbinds: Long = 0L,
+    val shizukuFailures: Long = 0L,
     val dbSizeKb: Long = 0L,
     val activeWidgetCount: Int = 0
 )
@@ -397,13 +447,23 @@ data class AggregatedStats(
     val transitionMinutes: Double = 0.0,
     val gapMinutes: Double = 0.0,
     val overallDrainPctPerHr: Double = 0.0,
-    val isFallbackSinceCharge: Boolean = false
+    val isFallbackSinceCharge: Boolean = false,
+    val hasDischargePower: Boolean = false,
+    val isChargingOnly: Boolean = false,
+    val avgChargePowerMw: Double = 0.0,
+    val peakChargePowerMw: Double = 0.0,
+    val isPowerEstimated: Boolean = false,
+    val isScreenOnRateEstimated: Boolean = false,
+    val isScreenOffRateEstimated: Boolean = false,
+    val missingPowerMinutes: Double = 0.0,
+    val hasCpuHistory: Boolean = false,
+    val validCpuSampleCount: Int = 0
 )
 
 data class LiveTelemetrySnapshot(
     val timestampMs: Long = System.currentTimeMillis(),
-    val deviceModel: String = android.os.Build.MODEL,
-    val androidRelease: String = android.os.Build.VERSION.RELEASE,
+    val deviceModel: String = android.os.Build.MODEL ?: "Pixel",
+    val androidRelease: String = android.os.Build.VERSION.RELEASE ?: "",
     val sdkInt: Int = android.os.Build.VERSION.SDK_INT,
     val shizukuStatus: ShizukuStatus = ShizukuStatus.DISABLED,
     val battery: BatterySnapshot = BatterySnapshot(),
@@ -427,5 +487,6 @@ data class LiveTelemetrySnapshot(
     val selfMonitor: SelfMonitorSnapshot = SelfMonitorSnapshot(),
     val railsWarmingUp: Boolean = false,
     val railsIntervalSec: Double? = null,
-    val measuredCpuLoadPct: Double? = null
+    val measuredCpuLoadPct: Double? = null,
+    val railsAreConsumerEstimates: Boolean = false
 )

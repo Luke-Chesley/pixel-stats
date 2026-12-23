@@ -56,42 +56,20 @@ object WidgetChartRenderer {
         val w = bmp.width.toFloat()
         val h = bmp.height.toFloat()
 
-        if (values.size < 2) {
+        val finiteValues = values.filter { it.isFinite() }
+        if (finiteValues.size < 2) {
             drawNoHistory(canvas, w, h, trackColor)
             return bmp
         }
 
-        val minVal = values.minOrNull() ?: 0f
-        val maxVal = values.maxOrNull() ?: 1f
+        val minVal = finiteValues.minOrNull() ?: 0f
+        val maxVal = finiteValues.maxOrNull() ?: 1f
         val span = (maxVal - minVal).takeIf { it > 0.001f } ?: 1f
         val padX = 10f
         val padY = h * 0.14f
         val usableW = (w - padX * 2f).coerceAtLeast(1f)
         val usableH = (h - padY * 2f).coerceAtLeast(1f)
         val stepX = usableW / (values.size - 1).coerceAtLeast(1)
-
-        val linePath = Path()
-        val fillPath = Path()
-        var lastX = padX
-        var lastY = h - padY
-
-        values.forEachIndexed { idx, v ->
-            val x = padX + idx * stepX
-            val norm = ((v - minVal) / span).coerceIn(0f, 1f)
-            val y = h - padY - norm * usableH
-            if (idx == 0) {
-                linePath.moveTo(x, y)
-                fillPath.moveTo(x, h)
-                fillPath.lineTo(x, y)
-            } else {
-                linePath.lineTo(x, y)
-                fillPath.lineTo(x, y)
-            }
-            lastX = x
-            lastY = y
-        }
-        fillPath.lineTo(lastX, h)
-        fillPath.close()
 
         val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.FILL
@@ -105,8 +83,6 @@ object WidgetChartRenderer {
                 Shader.TileMode.CLAMP
             )
         }
-        canvas.drawPath(fillPath, fillPaint)
-
         val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = lineColor
             style = Paint.Style.STROKE
@@ -114,13 +90,63 @@ object WidgetChartRenderer {
             strokeCap = Paint.Cap.ROUND
             strokeJoin = Paint.Join.ROUND
         }
-        canvas.drawPath(linePath, strokePaint)
-
         val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = lineColor
             style = Paint.Style.FILL
         }
-        canvas.drawCircle(lastX, lastY, 7f, dotPaint)
+
+        var linePath: Path? = null
+        var fillPath: Path? = null
+        var segStartX = padX
+        var segLastX = padX
+        var segCount = 0
+        var lastFiniteX = padX
+        var lastFiniteY = h - padY
+
+        fun flushSegment() {
+            val lp = linePath
+            val fp = fillPath
+            if (lp != null && fp != null) {
+                if (segCount >= 2) {
+                    fp.lineTo(segLastX, h)
+                    fp.close()
+                    canvas.drawPath(fp, fillPaint)
+                    canvas.drawPath(lp, strokePaint)
+                } else {
+                    canvas.drawCircle(segStartX, lastFiniteY, 4.5f, dotPaint)
+                }
+            }
+            linePath = null
+            fillPath = null
+            segCount = 0
+        }
+
+        values.forEachIndexed { idx, v ->
+            if (!v.isFinite()) {
+                flushSegment()
+                return@forEachIndexed
+            }
+            val x = padX + idx * stepX
+            val norm = ((v - minVal) / span).coerceIn(0f, 1f)
+            val y = h - padY - norm * usableH
+            if (linePath == null) {
+                linePath = Path().apply { moveTo(x, y) }
+                fillPath = Path().apply {
+                    moveTo(x, h)
+                    lineTo(x, y)
+                }
+                segStartX = x
+            } else {
+                linePath!!.lineTo(x, y)
+                fillPath!!.lineTo(x, y)
+            }
+            segLastX = x
+            segCount++
+            lastFiniteX = x
+            lastFiniteY = y
+        }
+        flushSegment()
+        canvas.drawCircle(lastFiniteX, lastFiniteY, 7f, dotPaint)
 
         return bmp
     }
@@ -138,11 +164,12 @@ object WidgetChartRenderer {
         val h = bmp.height.toFloat()
 
         val series = prepareBarSeries(values, maxBars = 14)
-        if (series.isEmpty()) {
+        val finiteSeries = series.filter { it.isFinite() }
+        if (finiteSeries.isEmpty()) {
             drawNoHistory(canvas, w, h, trackColor)
             return bmp
         }
-        val maxVal = (series.maxOrNull() ?: 1f).coerceAtLeast(0.001f)
+        val maxVal = (finiteSeries.maxOrNull() ?: 1f).coerceAtLeast(0.001f)
         val gap = 8f
         val barW = ((w - gap * (series.size - 1)) / series.size).coerceAtLeast(6f)
         val radius = barW / 2f
@@ -153,10 +180,12 @@ object WidgetChartRenderer {
         series.forEachIndexed { idx, v ->
             val left = idx * (barW + gap)
             val right = left + barW
-            val ratio = (v / maxVal).coerceIn(0.08f, 1f)
-            val top = h * (1f - ratio)
             canvas.drawRoundRect(RectF(left, 0f, right, h), radius, radius, bgPaint)
-            canvas.drawRoundRect(RectF(left, top, right, h), radius, radius, fgPaint)
+            if (v.isFinite()) {
+                val ratio = (v / maxVal).coerceIn(0.08f, 1f)
+                val top = h * (1f - ratio)
+                canvas.drawRoundRect(RectF(left, top, right, h), radius, radius, fgPaint)
+            }
         }
         return bmp
     }

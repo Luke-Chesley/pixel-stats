@@ -115,12 +115,17 @@ fun PowerScreen(snapshot: LiveTelemetrySnapshot) {
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         SectionHeader(
-                            title = "ODPM Hardware Power Rails",
+                            title = if (snapshot.railsAreConsumerEstimates) {
+                                "Subsystem Energy Consumers (Estimated)"
+                            } else {
+                                "ODPM Hardware Power Rails"
+                            },
                             subtitle = when {
                                 snapshot.railsWarmingUp ->
                                     "${snapshot.rails.size} sensors • warming up (waiting for second timestamp)"
                                 snapshot.rails.isNotEmpty() -> buildString {
                                     append("${snapshot.rails.size} sensors")
+                                    if (snapshot.railsAreConsumerEstimates) append(" (estimated)")
                                     snapshot.railsIntervalSec?.let {
                                         append(String.format(Locale.US, " • %.0fs measured delta", it))
                                     } ?: append(" • hardware updates ~20-30s")
@@ -166,7 +171,7 @@ fun PowerScreen(snapshot: LiveTelemetrySnapshot) {
                                         )
                                         Spacer(Modifier.width(8.dp))
                                         Text(
-                                            text = if (rail.powerMw > 0.05) {
+                                            text = if (rail.hasLiveDelta) {
                                                 TelemetryFormatters.formatMw(rail.powerMw)
                                             } else {
                                                 String.format(Locale.US, "%.1f mWh", rail.energyUws / 3_600_000.0)
@@ -179,8 +184,11 @@ fun PowerScreen(snapshot: LiveTelemetrySnapshot) {
                                     Spacer(Modifier.height(3.dp))
                                     LinearProgressIndicator(
                                         progress = {
-                                            if (rail.powerMw > 0.0) (rail.powerMw / maxRailPower).toFloat().coerceIn(0f, 1f)
-                                            else 0.05f
+                                            if (rail.hasLiveDelta) {
+                                                (rail.powerMw / maxRailPower).toFloat().coerceIn(0f, 1f)
+                                            } else {
+                                                0.05f
+                                            }
                                         },
                                         modifier = Modifier
                                             .fillMaxWidth()
@@ -203,12 +211,13 @@ fun PowerScreen(snapshot: LiveTelemetrySnapshot) {
                     Column(modifier = Modifier.fillMaxWidth()) {
                         SectionHeader(
                             title = "System Power Breakdown",
-                            subtitle = String.format(
-                                Locale.US,
-                                "Since full charge: %.1f mAh actual (%.1f mAh computed)",
-                                gb.actualDrainMah,
-                                gb.computedDrainMah
-                            )
+                            subtitle = buildString {
+                                append("Since full charge: ${gb.formatActualDrain()} actual ")
+                                append(String.format(Locale.US, "(%.1f mAh computed)", gb.computedDrainMah))
+                                if (gb.isTruncated) {
+                                    append(" • Partial dump")
+                                }
+                            }
                         )
                         Spacer(Modifier.height(10.dp))
                         val sortedComps = remember(gb.components) {
@@ -262,12 +271,30 @@ fun PowerScreen(snapshot: LiveTelemetrySnapshot) {
         item {
             SectionHeader(
                 title = "Per-App Battery Usage",
-                subtitle = if (snapshot.topAppDrain.isNotEmpty()) {
-                    "${snapshot.topAppDrain.size} apps tracked since last charge"
-                } else {
-                    "Connect Shizuku to inspect per-app mAh and wakelock attribution"
+                subtitle = when {
+                    snapshot.topAppDrain.isNotEmpty() && snapshot.globalBreakdown.isTruncated ->
+                        "${snapshot.topAppDrain.size} apps shown • Partial list (batterystats hit size limit)"
+                    snapshot.topAppDrain.isNotEmpty() ->
+                        "${snapshot.topAppDrain.size} apps tracked since last charge (% of listed app drain)"
+                    else ->
+                        "Connect Shizuku to inspect per-app mAh and wakelock attribution"
                 }
             )
+        }
+
+        if (snapshot.globalBreakdown.isTruncated && snapshot.topAppDrain.isNotEmpty()) {
+            item {
+                PixelCard(
+                    modifier = Modifier.fillMaxWidth(),
+                    containerColor = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.55f)
+                ) {
+                    Text(
+                        text = "Warning: batterystats output was truncated before the end of the UID list. Totals and percentages reflect only the captured subset.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onErrorContainer
+                    )
+                }
+            }
         }
 
         if (snapshot.topAppDrain.isEmpty()) {
@@ -346,7 +373,9 @@ private fun AppDrainRowCard(entry: AppDrainEntry) {
                         color = MaterialTheme.colorScheme.primary
                     )
                     Text(
-                        text = String.format(Locale.US, "%.1f%%", entry.sharePct),
+                        text = entry.deviceSharePct?.let {
+                            String.format(Locale.US, "%.1f%% apps • %.1f%% dev", entry.sharePct, it)
+                        } ?: String.format(Locale.US, "%.1f%% apps", entry.sharePct),
                         style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )

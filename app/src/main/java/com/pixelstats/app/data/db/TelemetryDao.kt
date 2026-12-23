@@ -6,6 +6,12 @@ import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import androidx.room.Transaction
 
+data class WindowHistorySnapshot(
+    val samples: List<TelemetrySampleEntity>,
+    val selfMetrics: List<SelfMetricEntity>,
+    val isFallbackSinceCharge: Boolean
+)
+
 @Dao
 interface TelemetryDao {
 
@@ -27,6 +33,32 @@ interface TelemetryDao {
             pruneSamplesBefore(pruneCutoffMs)
             pruneSelfMetricsBefore(pruneCutoffMs)
         }
+    }
+
+    @Transaction
+    suspend fun getWindowHistorySnapshot(
+        isSinceCharge: Boolean,
+        fixedDurationMs: Long,
+        nowWallMs: Long,
+        fallbackDurationMs: Long = 24 * 60 * 60_000L
+    ): WindowHistorySnapshot {
+        var isFallback = false
+        val sinceMs = if (isSinceCharge) {
+            val lastChargeTs = getLastChargingTimestamp()
+            if (lastChargeTs != null) {
+                lastChargeTs
+            } else {
+                isFallback = true
+                nowWallMs - fallbackDurationMs
+            }
+        } else {
+            nowWallMs - fixedDurationMs
+        }
+        return WindowHistorySnapshot(
+            samples = getSamplesSince(sinceMs),
+            selfMetrics = getSelfMetricsSince(sinceMs),
+            isFallbackSinceCharge = isFallback
+        )
     }
 
     @Query("SELECT * FROM telemetry_samples WHERE timestampMs >= :sinceMs ORDER BY timestampMs ASC")

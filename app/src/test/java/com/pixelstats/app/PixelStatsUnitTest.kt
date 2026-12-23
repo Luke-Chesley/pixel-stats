@@ -156,9 +156,13 @@ class PixelStatsUnitTest {
         assertEquals(99_012, DumpsysParsers.parseAndroidUid("u0i12"))
         assertEquals(1_010_250, DumpsysParsers.parseAndroidUid("u10a250"))
         assertEquals(20_005, DumpsysParsers.parseAndroidUid("u0sdk5"))
-        // Invalid isolated ID crossing PER_USER_RANGE (100_000) must be rejected
+        // AOSP UserHandle.formatUid display forms for SDK sandbox and FIRST_ISOLATED_UID
+        assertEquals(20_005, DumpsysParsers.parseAndroidUid("u0a10005"))
+        assertEquals(99_000, DumpsysParsers.parseAndroidUid("u0ai9000"))
+        // Invalid IDs crossing PER_USER_RANGE / bounds must still be rejected
         assertNull(DumpsysParsers.parseAndroidUid("u0i9001"))
-        assertNull(DumpsysParsers.parseAndroidUid("u0ai9000"))
+        assertNull(DumpsysParsers.parseAndroidUid("u0ai9001"))
+        assertNull(DumpsysParsers.parseAndroidUid("u0a20000"))
         assertTrue(parsed.appEntries.any { it.uid == 1_010_250 && it.wifiMah == 4.0 })
     }
 
@@ -311,12 +315,12 @@ class PixelStatsUnitTest {
         var id = 1L
         // 80 high-power samples every 45s (3000 mW)
         repeat(80) { i ->
-            samples += TelemetrySampleEntity(id++, ts, 90, 3900, 769_000, 3000.0, 34.0, false, true, if (i == 0) 100.0 else 0.0, 6000, 12000, 0, 0, 34.0, 36.0, 0)
+            samples += TelemetrySampleEntity(id++, ts, 90, 3900, 769_000, 3000.0, 34.0, false, true, if (i == 0) 100.0 else 0.0, 6000, 12000, 0, 0, 34.0, 36.0, 0, currentValid = true, cpuValid = true)
             ts += 45_000L
         }
         // 5 low-power samples every 15 min (400 mW)
         repeat(5) {
-            samples += TelemetrySampleEntity(id++, ts, 85, 3880, 103_000, 400.0, 31.0, false, true, 0.0, 6000, 12000, 0, 0, 31.0, 33.0, 0)
+            samples += TelemetrySampleEntity(id++, ts, 85, 3880, 103_000, 400.0, 31.0, false, true, 0.0, 6000, 12000, 0, 0, 31.0, 33.0, 0, currentValid = true, cpuValid = true)
             ts += 15 * 60_000L
         }
 
@@ -337,6 +341,7 @@ class PixelStatsUnitTest {
         )
         val agg = AggregationEngine.compute(TimeWindow.ONE_HOUR, samples)
         assertEquals(2.09, agg.screenOffDrainPctPerHr, 0.05)
+        assertTrue(agg.isScreenOffRateEstimated)
     }
 
     @Test
@@ -377,7 +382,7 @@ class PixelStatsUnitTest {
             34% TOTAL: 22% user + 10% kernel + 2% iowait
         """.trimIndent()
         val cpu = DumpsysParsers.parseCpuInfo(cpuRaw)
-        assertEquals(34.0, cpu.totalCpuPct, 0.01)
+        assertEquals(34.0, cpu.totalCpuPct!!, 0.01)
         assertEquals(2, cpu.topProcesses.size)
         assertEquals("com.android.systemui", cpu.topProcesses.first().name)
 

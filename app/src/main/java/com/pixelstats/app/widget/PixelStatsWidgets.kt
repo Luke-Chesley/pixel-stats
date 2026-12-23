@@ -203,6 +203,7 @@ private fun cleanupDeletedConfigs(context: Context, appWidgetIds: IntArray) {
     val app = context.applicationContext as? PixelStatsApp ?: return
     CoroutineScope(Dispatchers.IO).launch {
         appWidgetIds.forEach { app.preferences.removeWidgetConfig(it) }
+        app.repository.invalidateWidgetCaches()
         app.repository.getAllActiveWidgetIds(forceRefresh = true)
     }
 }
@@ -261,7 +262,7 @@ private fun CompactWidgetContent(
                 modifier = GlanceModifier.defaultWeight()
             )
             Text(
-                text = config.timeWindow.shortLabel,
+                text = bound.windowLabel,
                 style = TextStyle(
                     color = if (config.surfaceStyle == WidgetSurfaceStyle.DYNAMIC) {
                         GlanceTheme.colors.primary
@@ -389,7 +390,7 @@ private fun MediumWidgetContent(
     ) {
         Column(modifier = GlanceModifier.defaultWeight()) {
             Text(
-                text = "${bound.title} • ${config.timeWindow.shortLabel}",
+                text = "${bound.title} • ${bound.windowLabel}",
                 style = TextStyle(color = secondaryText, fontSize = 11.sp, fontWeight = FontWeight.Medium),
                 maxLines = 1
             )

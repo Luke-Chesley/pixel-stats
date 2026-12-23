@@ -70,11 +70,17 @@ fun SelfAndSettingsScreen(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
+                        val drainLabel = if (self.selfDeviceDrainSharePct != null) {
+                            "Own Drain (% of device)"
+                        } else {
+                            "Own Drain (% of apps)"
+                        }
+                        val drainPct = self.selfDeviceDrainSharePct ?: self.selfAppDrainSharePct
                         MetricPill(
-                            label = "Own Drain (% of app drain)",
+                            label = drainLabel,
                             value = self.selfBatteryMah?.let {
                                 "${TelemetryFormatters.formatMah(it)} (${
-                                    String.format(Locale.US, "%.2f%%", self.selfBatterySharePct ?: 0.0)
+                                    String.format(Locale.US, "%.2f%%", drainPct ?: 0.0)
                                 })"
                             } ?: "Needs Shizuku",
                             modifier = Modifier.weight(1f),
@@ -82,8 +88,8 @@ fun SelfAndSettingsScreen(
                         )
                         MetricPill(
                             label = "UID CPU / Process CPU",
-                            value = "${TelemetryFormatters.formatDurationMs(self.healthSnapshotCpuMs)} / ${
-                                TelemetryFormatters.formatDurationMs(self.elapsedCpuMs)
+                            value = "${self.uidCpuMs?.let { TelemetryFormatters.formatDurationMs(it) } ?: "—"} / ${
+                                TelemetryFormatters.formatDurationMs(self.processCpuMs)
                             }",
                             modifier = Modifier.weight(1f),
                             containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.72f)
@@ -96,7 +102,7 @@ fun SelfAndSettingsScreen(
                     ) {
                         MetricPill(
                             label = "Wakelock Held",
-                            value = TelemetryFormatters.formatDurationMs(self.healthSnapshotWakelockMs),
+                            value = self.uidWakelockMs?.let { TelemetryFormatters.formatDurationMs(it) } ?: "—",
                             modifier = Modifier.weight(1f),
                             containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.72f)
                         )
@@ -107,6 +113,12 @@ fun SelfAndSettingsScreen(
                             containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.72f)
                         )
                     }
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        text = "Last timings: acquire ${self.lastAcquireMs}ms • db ${self.lastPersistMs}ms • diag ${self.lastDiagMs}ms",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.8f)
+                    )
                     Spacer(Modifier.height(8.dp))
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -119,8 +131,8 @@ fun SelfAndSettingsScreen(
                             containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.72f)
                         )
                         MetricPill(
-                            label = "Shizuku IPC",
-                            value = self.shizukuCommandsRun.toString(),
+                            label = "Shizuku (b/f)",
+                            value = "${self.shizukuCommandsRun} (${self.shizukuBinds}/${self.shizukuFailures})",
                             modifier = Modifier.weight(1f),
                             containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.72f)
                         )
@@ -210,7 +222,7 @@ fun SelfAndSettingsScreen(
                     }
                     Spacer(Modifier.height(8.dp))
                     Text(
-                        text = "Pixel Stats uses zero INTERNET permission and runs fixed read-only diagnostics with stream filtering. Turning this off unbinds Shizuku immediately and clears cached privileged readings.",
+                        text = "Pixel Stats declares zero INTERNET permission and runs fixed read-only diagnostics with stream filtering. Turning this off unbinds Shizuku immediately and clears live and cached privileged readings (local numeric time-series history follows 7-day retention).",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )

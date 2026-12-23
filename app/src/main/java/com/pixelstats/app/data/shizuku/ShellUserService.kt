@@ -118,6 +118,10 @@ internal object DiagnosticOutputFilter {
         Regex("""^(?:UID|Uid)\s+(?:u\d+(?:ai|a|s|i|sdk)\d+|\d+):""")
     private val psLineRegex = Regex("""^\s*(\d+)\s+(\d+)\s+(.+)$""")
     private val whitespaceRegex = Regex("""\s+""")
+    private val btDeviceLineRegex =
+        Regex("""([0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}).*?name=""")
+    private val btRelevantDetailRegex =
+        Regex("""batteryLevel|mConnectionState|\b(?:STATE_CONNECTED|CONNECTED|DISCONNECTED|DISCONNECTING|CONNECTING)\b""", RegexOption.IGNORE_CASE)
 
     fun readFiltered(
         cmd: DiagnosticCommand,
@@ -126,27 +130,27 @@ internal object DiagnosticOutputFilter {
         maxRawScanBytes: Int = MAX_RAW_SCAN_BYTES
     ): String {
         val rawLimitHit = AtomicBoolean(false)
+        val totalRawBytesRead = java.util.concurrent.atomic.AtomicLong(0L)
         val bounded = object : FilterInputStream(input) {
-            private var bytesRead = 0L
-
             override fun read(): Int {
-                if (bytesRead >= maxRawScanBytes) {
+                val cur = totalRawBytesRead.get()
+                if (cur >= maxRawScanBytes) {
                     rawLimitHit.set(true)
                     return -1
                 }
                 val b = super.read()
-                if (b >= 0) bytesRead++
+                if (b >= 0) totalRawBytesRead.incrementAndGet()
                 return b
             }
 
             override fun read(b: ByteArray, off: Int, len: Int): Int {
-                val remaining = (maxRawScanBytes - bytesRead).toInt()
+                val remaining = (maxRawScanBytes - totalRawBytesRead.get()).toInt()
                 if (remaining <= 0) {
                     rawLimitHit.set(true)
                     return -1
                 }
                 val n = super.read(b, off, minOf(len, remaining))
-                if (n > 0) bytesRead += n
+                if (n > 0) totalRawBytesRead.addAndGet(n.toLong())
                 return n
             }
         }
@@ -154,6 +158,8 @@ internal object DiagnosticOutputFilter {
         val out = StringBuilder()
         var outBytes = 0
         var truncated = false
+        var inBatterySection = false
+        var batterySectionEnded = false
         val budget = (maxOutputBytes - TRUNCATED_MARKER.toByteArray(Charsets.UTF_8).size)
             .coerceAtLeast(256)
 
@@ -172,14 +178,13 @@ internal object DiagnosticOutputFilter {
         BufferedReader(InputStreamReader(bounded, Charsets.UTF_8), 8192).use { reader ->
             when (cmd) {
                 DiagnosticCommand.BATTERYSTATS_CHARGED -> {
-                    var inSection = false
                     var sectionHeaderIndent = 0
                     while (true) {
                         val line = reader.readLine() ?: break
                         val trimmed = line.trim()
-                        if (!inSection) {
+                        if (!inBatterySection) {
                             if (trimmed.startsWith("Estimated power use (mAh):")) {
-                                inSection = true
+                                inBatterySection = true
                                 sectionHeaderIndent = line.indexOfFirst { !it.isWhitespace() }.coerceAtLeast(0)
                                 if (!appendLine(line)) break
                             }
@@ -195,6 +200,12 @@ internal object DiagnosticOutputFilter {
                         val isUidRow = leadingSpaces >= sectionHeaderIndent &&
                             uidLinePrefixRegex.containsMatchIn(trimmed)
                         if (!isUidRow && leadingSpaces <= sectionHeaderIndent) {
+                            if (totalRawBytesRead.get() >= maxRawScanBytes) {
+                                // Partial line at raw scan boundary may be a cut-off UID header
+                                truncated = true
+                            } else {
+                                batterySectionEnded = true
+                            }
                             break
                         }
                         if (!appendLine(line)) break
@@ -217,6 +228,32 @@ internal object DiagnosticOutputFilter {
                     }
                 }
 
+                DiagnosticCommand.BLUETOOTH_MANAGER -> {
+                    var inDeviceBlock = false
+                    while (true) {
+                        val line = reader.readLine() ?: break
+                        val trimmed = line.trim()
+                        if (trimmed.isEmpty()) {
+                            if (inDeviceBlock) {
+                                inDeviceBlock = false
+                                if (!appendLine("")) break
+                            }
+                            continue
+                        }
+                        if (btDeviceLineRegex.containsMatchIn(line)) {
+                            inDeviceBlock = true
+                            if (!appendLine(line)) break
+                        } else if (!line.startsWith(" ") && !line.startsWith("\t")) {
+                            if (inDeviceBlock) {
+                                inDeviceBlock = false
+                                if (!appendLine("Section:")) break
+                            }
+                        } else if (inDeviceBlock && btRelevantDetailRegex.containsMatchIn(line)) {
+                            if (!appendLine(line)) break
+                        }
+                    }
+                }
+
                 else -> {
                     while (true) {
                         val line = reader.readLine() ?: break
@@ -226,10 +263,14 @@ internal object DiagnosticOutputFilter {
             }
         }
 
-        if (rawLimitHit.get() && cmd != DiagnosticCommand.BATTERYSTATS_CHARGED) {
-            truncated = true
-        } else if (rawLimitHit.get() && cmd == DiagnosticCommand.BATTERYSTATS_CHARGED && out.isEmpty()) {
-            truncated = true
+        if (rawLimitHit.get()) {
+            if (cmd == DiagnosticCommand.BATTERYSTATS_CHARGED) {
+                if (!inBatterySection || !batterySectionEnded) {
+                    truncated = true
+                }
+            } else {
+                truncated = true
+            }
         }
         if (truncated) {
             out.append(TRUNCATED_MARKER)
@@ -242,12 +283,13 @@ internal object DiagnosticOutputFilter {
  * Runs inside Shizuku's privileged shell (uid 2000) process.
  * Strictly executes fixed-argv read-only diagnostics without a shell interpreter,
  * enforces fail-closed Binder caller UID verification, filters stdout in-process,
- * and applies hard subprocess timeouts using one persistent daemon reader executor.
+ * drains stderr separately, and applies hard subprocess timeouts using a persistent
+ * 2-thread daemon reader executor.
  */
 class ShellUserService() : IShellService.Stub() {
 
     private var appContext: Context? = null
-    private val readerExecutor = Executors.newSingleThreadExecutor { runnable ->
+    private val readerExecutor = Executors.newFixedThreadPool(2) { runnable ->
         Thread(runnable, "ps-diag-reader").apply { isDaemon = true }
     }
 
@@ -276,15 +318,43 @@ class ShellUserService() : IShellService.Stub() {
         var process: java.lang.Process? = null
         return try {
             process = ProcessBuilder(cmd.argv)
-                .redirectErrorStream(true)
+                .redirectErrorStream(false)
                 .start()
             val activeProcess = process
-            val future = readerExecutor.submit<String> {
+            val stderrFuture = readerExecutor.submit<String> {
+                activeProcess.errorStream.use { err ->
+                    val buf = ByteArray(256)
+                    val captured = StringBuilder()
+                    var total = 0
+                    while (true) {
+                        val n = err.read(buf)
+                        if (n <= 0) break
+                        if (total < 256) {
+                            val take = minOf(n, 256 - total)
+                            captured.append(String(buf, 0, take, Charsets.UTF_8))
+                            total += take
+                        }
+                    }
+                    captured.toString().trim()
+                }
+            }
+            val stdoutFuture = readerExecutor.submit<String> {
                 activeProcess.inputStream.use { input ->
                     DiagnosticOutputFilter.readFiltered(cmd, input, cappedBytes)
                 }
             }
-            future.get(DIAGNOSTIC_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+            val stdout = stdoutFuture.get(DIAGNOSTIC_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+            val errPreview = runCatching { stderrFuture.get(300, TimeUnit.MILLISECONDS) }.getOrDefault("")
+            if (stdout.isBlank()) {
+                val exited = runCatching { activeProcess.waitFor(200, TimeUnit.MILLISECONDS) }.getOrDefault(false)
+                if (exited && activeProcess.exitValue() != 0) {
+                    return "ERROR: Diagnostic exited with code ${activeProcess.exitValue()}"
+                }
+                if (errPreview.isNotBlank()) {
+                    return "ERROR: Diagnostic returned no stdout"
+                }
+            }
+            stdout
         } catch (t: Throwable) {
             "ERROR: ${t.message}"
         } finally {

@@ -6,45 +6,97 @@ on:
   pull_request:
     branches: [ main ]
 
+permissions:
+  contents: read
+
 jobs:
   build-and-test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Set up JDK 21
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
         with:
           distribution: temurin
           java-version: '21'
 
       - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@v4
+        uses: gradle/actions/setup-gradle@748248ddd2a24f49513d8f472f81c3a07d4d50e1 # v4.4.4
 
       - name: Install Android SDK 36 & Build Tools 35.0.0
         run: |
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;35.0.0"
 
-      - name: Run unit tests and build Debug & Release APKs
-        run: ./gradlew testDebugUnitTest assembleDebug assembleRelease --no-daemon
+      - name: Run unit tests, full lint, and build Debug & Release APKs
+        run: ./gradlew testDebugUnitTest lintDebug assembleDebug assembleRelease --no-daemon
 
-      - name: Verify merged release manifest has no INTERNET permission
+      - name: Export release runtime dependency graph
+        run: |
+          mkdir -p app/build/outputs
+          ./gradlew :app:dependencies --configuration releaseRuntimeClasspath --no-daemon > app/build/outputs/release-dependencies.txt
+
+      - name: Verify merged release manifest and packaged release APK have no INTERNET permission
         run: |
           MANIFEST="app/build/intermediates/merged_manifests/release/processReleaseManifest/AndroidManifest.xml"
+          APK="app/build/outputs/apk/release/app-release-unsigned.apk"
+          PERM_OUT="app/build/outputs/apk/release/release-apk-permissions.txt"
           test -f "$MANIFEST"
-          ! grep -q "android.permission.INTERNET" "$MANIFEST"
-          echo "Verified: zero INTERNET permission in merged release manifest."
+          test -f "$APK"
+          python3 - "$MANIFEST" <<'PY'
+          import sys
+          import xml.etree.ElementTree as ET
 
-      - name: Upload unit test report
+          root = ET.parse(sys.argv[1]).getroot()
+          if root.tag != "manifest":
+              raise SystemExit("Missing manifest root")
+          perms = {
+              e.get("{http://schemas.android.com/apk/res/android}name")
+              for e in root
+              if e.tag in {"uses-permission", "uses-permission-sdk-23", "uses-permission-sdk-m"}
+          }
+          if "android.permission.INTERNET" in perms:
+              raise SystemExit("Unexpected INTERNET permission in merged release manifest")
+          print("Verified release manifest:", sorted(p for p in perms if p))
+          PY
+
+          "$ANDROID_HOME/build-tools/35.0.0/aapt2" dump permissions "$APK" > "$PERM_OUT"
+          python3 - "$PERM_OUT" <<'PY'
+          import sys
+
+          text = open(sys.argv[1], encoding="utf-8").read()
+          if "package: com.pixelstats.app" not in text:
+              raise SystemExit("Missing expected package header in aapt2 permission dump")
+          if "android.permission.INTERNET" in text:
+              raise SystemExit("Unexpected INTERNET permission in packaged release APK")
+          print("Verified packaged release APK permissions")
+          PY
+
+      - name: Upload unit test and lint reports
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: unit-test-reports
-          path: app/build/reports/tests/testDebugUnitTest/
+          name: unit-test-and-lint-reports
+          path: |
+            app/build/reports/tests/testDebugUnitTest/
+            app/build/reports/lint-results-debug.html
+            app/build/reports/lint-results-debug.xml
 
       - name: Upload debug APK
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: app-debug-apk
           path: app/build/outputs/apk/debug/app-debug.apk
+
+      - name: Upload release verification artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: app-release-verification
+          path: |
+            app/build/outputs/apk/release/app-release-unsigned.apk
+            app/build/outputs/apk/release/release-apk-permissions.txt
+            app/build/intermediates/merged_manifests/release/processReleaseManifest/AndroidManifest.xml
+            app/build/outputs/release-dependencies.txt

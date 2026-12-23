@@ -197,7 +197,8 @@ fun SparklineChart(
     Canvas(modifier = modifier) {
         val w = size.width
         val h = size.height
-        if (values.size < 2 || w <= 4f || h <= 4f) {
+        val finiteValues = values.filter { it.isFinite() }
+        if (finiteValues.size < 2 || w <= 4f || h <= 4f) {
             drawLine(
                 color = emptyColor,
                 start = Offset(0f, h * 0.65f),
@@ -207,54 +208,76 @@ fun SparklineChart(
             return@Canvas
         }
 
-        val minVal = values.minOrNull() ?: 0f
-        val maxVal = values.maxOrNull() ?: 1f
+        val minVal = finiteValues.minOrNull() ?: 0f
+        val maxVal = finiteValues.maxOrNull() ?: 1f
         val span = (maxVal - minVal).takeIf { it > 0.001f } ?: 1f
         val padY = h * 0.12f
         val usableH = (h - padY * 2f).coerceAtLeast(1f)
         val stepX = w / (values.size - 1).coerceAtLeast(1)
+        val fillBrush = Brush.verticalGradient(
+            colors = listOf(lineColor.copy(alpha = fillAlpha), Color.Transparent),
+            startY = 0f,
+            endY = h
+        )
+        val strokeStyle = Stroke(
+            width = strokeWidthDp.toPx(),
+            cap = StrokeCap.Round,
+            join = StrokeJoin.Round
+        )
+
+        var inSeg = false
+        var segCount = 0
+        var segStartX = 0f
+        var segLastX = 0f
+        var lastFiniteX = 0f
+        var lastFiniteY = h - padY
+
+        fun flushSegment() {
+            if (!inSeg) return
+            if (segCount >= 2) {
+                fillPath.lineTo(segLastX, h)
+                fillPath.close()
+                drawPath(path = fillPath, brush = fillBrush)
+                drawPath(path = linePath, color = lineColor, style = strokeStyle)
+            } else {
+                drawCircle(color = lineColor, radius = strokeWidthDp.toPx(), center = Offset(segStartX, lastFiniteY))
+            }
+            linePath.rewind()
+            fillPath.rewind()
+            inSeg = false
+            segCount = 0
+        }
 
         linePath.rewind()
         fillPath.rewind()
 
         values.forEachIndexed { i, v ->
+            if (!v.isFinite()) {
+                flushSegment()
+                return@forEachIndexed
+            }
             val x = i * stepX
             val norm = ((v - minVal) / span).coerceIn(0f, 1f)
             val y = h - padY - norm * usableH
-            if (i == 0) {
+            if (!inSeg) {
                 linePath.moveTo(x, y)
                 fillPath.moveTo(x, h)
                 fillPath.lineTo(x, y)
+                segStartX = x
+                inSeg = true
             } else {
                 linePath.lineTo(x, y)
                 fillPath.lineTo(x, y)
             }
+            segLastX = x
+            segCount++
+            lastFiniteX = x
+            lastFiniteY = y
         }
-        fillPath.lineTo(w, h)
-        fillPath.close()
-
-        drawPath(
-            path = fillPath,
-            brush = Brush.verticalGradient(
-                colors = listOf(lineColor.copy(alpha = fillAlpha), Color.Transparent),
-                startY = 0f,
-                endY = h
-            )
-        )
-        drawPath(
-            path = linePath,
-            color = lineColor,
-            style = Stroke(
-                width = strokeWidthDp.toPx(),
-                cap = StrokeCap.Round,
-                join = StrokeJoin.Round
-            )
-        )
+        flushSegment()
 
         // End dot highlight
-        val lastNorm = ((values.last() - minVal) / span).coerceIn(0f, 1f)
-        val lastY = h - padY - lastNorm * usableH
-        drawCircle(color = lineColor, radius = strokeWidthDp.toPx() * 1.4f, center = Offset(w - 2f, lastY))
+        drawCircle(color = lineColor, radius = strokeWidthDp.toPx() * 1.4f, center = Offset(lastFiniteX, lastFiniteY))
     }
 }
 
@@ -268,27 +291,31 @@ fun MiniBarChart(
     Canvas(modifier = modifier) {
         if (values.isEmpty()) return@Canvas
         val resampled = com.pixelstats.app.domain.AggregationEngine.downsample(values, 24)
-        val maxVal = (resampled.maxOrNull() ?: 1f).coerceAtLeast(0.001f)
+        val finite = resampled.filter { it.isFinite() }
+        if (finite.isEmpty()) return@Canvas
+        val maxVal = (finite.maxOrNull() ?: 1f).coerceAtLeast(0.001f)
         val count = resampled.size
         val gap = 4.dp.toPx()
         val barW = ((size.width - gap * (count - 1)) / count).coerceAtLeast(3f)
 
         resampled.forEachIndexed { idx, v ->
             val x = idx * (barW + gap)
-            val ratio = (v / maxVal).coerceIn(0.06f, 1f)
-            val barH = size.height * ratio
             drawRoundRect(
                 color = trackColor,
                 topLeft = Offset(x, 0f),
                 size = Size(barW, size.height),
                 cornerRadius = CornerRadius(barW / 2f, barW / 2f)
             )
-            drawRoundRect(
-                color = barColor,
-                topLeft = Offset(x, size.height - barH),
-                size = Size(barW, barH),
-                cornerRadius = CornerRadius(barW / 2f, barW / 2f)
-            )
+            if (v.isFinite()) {
+                val ratio = (v / maxVal).coerceIn(0.06f, 1f)
+                val barH = size.height * ratio
+                drawRoundRect(
+                    color = barColor,
+                    topLeft = Offset(x, size.height - barH),
+                    size = Size(barW, barH),
+                    cornerRadius = CornerRadius(barW / 2f, barW / 2f)
+                )
+            }
         }
     }
 }

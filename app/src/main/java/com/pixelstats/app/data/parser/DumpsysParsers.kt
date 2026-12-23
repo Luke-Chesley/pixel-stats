@@ -17,20 +17,30 @@ object DumpsysParsers {
 
     private const val MAX_LINE_LENGTH = 2048
 
+    enum class ParseQuality {
+        COMPLETE,
+        PARTIAL,
+        UNAVAILABLE,
+        FAILED
+    }
+
     data class ThermalDumpResult(
         val thermalStatus: Int,
         val sensors: List<ThermalSensorReading>,
-        val coolingDevices: List<CoolingDeviceReading>
+        val coolingDevices: List<CoolingDeviceReading>,
+        val quality: ParseQuality = ParseQuality.COMPLETE
     )
 
     data class BatteryStatsResult(
         val breakdown: GlobalPowerBreakdown,
-        val appEntries: List<AppDrainEntry>
+        val appEntries: List<AppDrainEntry>,
+        val quality: ParseQuality = ParseQuality.COMPLETE
     )
 
     data class CpuInfoResult(
-        val totalCpuPct: Double,
-        val topProcesses: List<ProcessUsageEntry>
+        val totalCpuPct: Double?,
+        val topProcesses: List<ProcessUsageEntry>,
+        val quality: ParseQuality = ParseQuality.COMPLETE
     )
 
     data class ProcMemResult(
@@ -49,6 +59,8 @@ object DumpsysParsers {
 
     fun parseThermalService(raw: String): ThermalDumpResult {
         var thermalStatus = 0
+        var sawThermalStatus = false
+        val isTruncated = raw.contains("<<TRUNCATED>>")
         val halSensors = linkedMapOf<String, ThermalSensorReading>()
         val cachedSensors = linkedMapOf<String, ThermalSensorReading>()
         val cooling = mutableListOf<CoolingDeviceReading>()
@@ -58,8 +70,10 @@ object DumpsysParsers {
         raw.lineSequence().forEach { rawLine ->
             if (rawLine.length > MAX_LINE_LENGTH) return@forEach
             val line = rawLine.trim()
+            if (line == "<<TRUNCATED>>") return@forEach
             when {
                 line.startsWith("Thermal Status:") -> {
+                    sawThermalStatus = true
                     thermalStatus = line.substringAfter("Thermal Status:").trim().toIntOrNull() ?: 0
                 }
                 line.startsWith("Cached temperatures:") -> section = "cached"
@@ -120,10 +134,17 @@ object DumpsysParsers {
                 .thenByDescending { it.tempC }
         )
 
+        val quality = when {
+            raw.isBlank() || (!sawThermalStatus && sensors.isEmpty() && cooling.isEmpty()) -> ParseQuality.FAILED
+            isTruncated -> ParseQuality.PARTIAL
+            else -> ParseQuality.COMPLETE
+        }
+
         return ThermalDumpResult(
             thermalStatus = thermalStatus,
             sensors = sensors,
-            coolingDevices = cooling.sortedByDescending { it.value }
+            coolingDevices = cooling.sortedByDescending { it.value },
+            quality = quality
         )
     }
 
@@ -143,7 +164,7 @@ object DumpsysParsers {
     }
 
     private val capacityRegex =
-        Regex("""Capacity:\s*([\d.]+),\s*Computed drain:\s*([\d.]+),\s*actual drain:\s*([\d.]+)""")
+        Regex("""Capacity:\s*([\d.]+),\s*Computed drain:\s*([\d.]+),\s*actual drain:\s*([\d.]+)(?:\s*-\s*([\d.]+))?""")
     private val componentLineRegex =
         Regex("""^([A-Za-z0-9_]+):\s*([\d.]+)\s+apps:\s*([\d.]+)""")
     private val uidPowerRegex =
@@ -167,9 +188,13 @@ object DumpsysParsers {
         var sectionHeaderIndent = 0
         var subSection = "global"
         var activeUidIndent = -1
+        var inUidStateBreakdown = false
+        var uidStateIndent = -1
         var capacity = 4970.0
         var computedDrain = 0.0
         var actualDrain = 0.0
+        var actualDrainMin: Double? = null
+        var actualDrainMax: Double? = null
         val isTruncated = raw.contains("<<TRUNCATED>>")
 
         val globalComponents = linkedMapOf<String, Double>()
@@ -211,6 +236,8 @@ object DumpsysParsers {
                     val (pkg, label) = uidResolver(uid)
                     subSection = "uids"
                     activeUidIndent = leadingSpaces
+                    inUidStateBreakdown = false
+                    uidStateIndent = -1
                     uidEntries += AppDrainEntry(
                         uid = uid,
                         packageName = pkg,
@@ -231,13 +258,25 @@ object DumpsysParsers {
             if (leadingSpaces in 0..sectionHeaderIndent) {
                 inPowerSection = false
                 activeUidIndent = -1
+                inUidStateBreakdown = false
+                uidStateIndent = -1
                 return@forEach
             }
 
             capacityRegex.find(trimmed)?.let { m ->
                 capacity = m.groupValues[1].toDoubleOrNull() ?: capacity
                 computedDrain = m.groupValues[2].toDoubleOrNull() ?: computedDrain
-                actualDrain = m.groupValues[3].toDoubleOrNull() ?: actualDrain
+                val firstActual = m.groupValues[3].toDoubleOrNull()
+                val secondActual = m.groupValues.getOrNull(4)?.takeIf { it.isNotBlank() }?.toDoubleOrNull()
+                if (firstActual != null && secondActual != null) {
+                    actualDrainMin = minOf(firstActual, secondActual)
+                    actualDrainMax = maxOf(firstActual, secondActual)
+                    actualDrain = (firstActual + secondActual) / 2.0
+                } else if (firstActual != null) {
+                    actualDrainMin = firstActual
+                    actualDrainMax = firstActual
+                    actualDrain = firstActual
+                }
                 return@forEach
             }
 
@@ -245,27 +284,52 @@ object DumpsysParsers {
                 trimmed == "Global" -> {
                     subSection = "global"
                     activeUidIndent = -1
+                    inUidStateBreakdown = false
+                    uidStateIndent = -1
                     return@forEach
                 }
                 trimmed.startsWith("(on battery, screen on)") -> {
                     subSection = "screen_on"
                     activeUidIndent = -1
+                    inUidStateBreakdown = false
+                    uidStateIndent = -1
                     return@forEach
                 }
                 trimmed.startsWith("(on battery, screen off") -> {
                     subSection = "screen_off"
                     activeUidIndent = -1
+                    inUidStateBreakdown = false
+                    uidStateIndent = -1
                     return@forEach
                 }
                 trimmed.startsWith("Per-app") || trimmed.startsWith("All apps") -> {
                     subSection = "uids"
                     activeUidIndent = -1
+                    inUidStateBreakdown = false
+                    uidStateIndent = -1
+                    return@forEach
+                }
+                subSection != "uids" && trimmed.startsWith("(") -> {
+                    // Route unknown global state breakdowns away from primary/screen-on/screen-off maps
+                    subSection = "other_global_state"
                     return@forEach
                 }
             }
 
-            // Handle multi-line component continuations following a UID row
+            // Handle multi-line component continuations following a UID row, skipping per-state subrows
             if (subSection == "uids" && uidEntries.isNotEmpty() && activeUidIndent >= 0 && leadingSpaces > activeUidIndent) {
+                if (trimmed.startsWith("(")) {
+                    inUidStateBreakdown = true
+                    uidStateIndent = leadingSpaces
+                    return@forEach
+                }
+                if (inUidStateBreakdown) {
+                    if (leadingSpaces > uidStateIndent) {
+                        return@forEach
+                    }
+                    inUidStateBreakdown = false
+                    uidStateIndent = -1
+                }
                 val matches = detailTokenRegex.findAll(trimmed).toList()
                 if (matches.isNotEmpty()) {
                     var prev = uidEntries[uidEntries.lastIndex]
@@ -296,16 +360,28 @@ object DumpsysParsers {
             }
         }
 
-        val totalReference = maxOf(
-            computedDrain,
-            uidEntries.sumOf { it.totalMah },
-            0.0001
-        )
+        val listedUidSum = uidEntries.sumOf { it.totalMah }
         val normalizedApps = uidEntries
             .sortedByDescending { it.totalMah }
             .map { entry ->
-                entry.copy(sharePct = (entry.totalMah / totalReference * 100.0).coerceIn(0.0, 100.0))
+                val appShare = if (listedUidSum > 0.0001) {
+                    (entry.totalMah / listedUidSum * 100.0).coerceIn(0.0, 100.0)
+                } else {
+                    0.0
+                }
+                val deviceShare = if (computedDrain > 0.0001) {
+                    (entry.totalMah / computedDrain * 100.0).coerceIn(0.0, 100.0)
+                } else {
+                    null
+                }
+                entry.copy(sharePct = appShare, deviceSharePct = deviceShare)
             }
+
+        val quality = when {
+            !foundPowerSection -> ParseQuality.UNAVAILABLE
+            isTruncated -> ParseQuality.PARTIAL
+            else -> ParseQuality.COMPLETE
+        }
 
         return BatteryStatsResult(
             breakdown = GlobalPowerBreakdown(
@@ -316,9 +392,12 @@ object DumpsysParsers {
                 screenOnComponents = screenOnComponents,
                 screenOffComponents = screenOffComponents,
                 hasPowerSection = foundPowerSection,
-                isTruncated = isTruncated
+                isTruncated = isTruncated,
+                actualDrainMinMah = actualDrainMin,
+                actualDrainMaxMah = actualDrainMax
             ),
-            appEntries = normalizedApps
+            appEntries = normalizedApps,
+            quality = quality
         )
     }
 
@@ -331,10 +410,12 @@ object DumpsysParsers {
             return if (uid in 0L..Int.MAX_VALUE.toLong()) uid.toInt() else null
         }
 
+        // Telemetry parser accepts AOSP UserHandle.formatUid display forms including SDK sandbox
+        // (u0a10005 -> 20005) and FIRST_ISOLATED_UID boundary (u0ai9000 -> 99000).
         uidAppRegex.matchEntire(trimmed)?.let { m ->
             val user = m.groupValues[1].toIntOrNull() ?: return null
             val appId = m.groupValues[2].toIntOrNull() ?: return null
-            if (appId !in 0..9_999) return null
+            if (appId !in 0..19_999) return null
             return combine(user, 10_000 + appId)
         }
         uidSysRegex.matchEntire(trimmed)?.let { m ->
@@ -352,7 +433,7 @@ object DumpsysParsers {
         uidAiRegex.matchEntire(trimmed)?.let { m ->
             val user = m.groupValues[1].toIntOrNull() ?: return null
             val aiId = m.groupValues[2].toIntOrNull() ?: return null
-            if (aiId !in 0..8_999) return null
+            if (aiId !in 0..9_000) return null
             return combine(user, 90_000 + aiId)
         }
         uidIsoRegex.matchEntire(trimmed)?.let { m ->
@@ -368,12 +449,14 @@ object DumpsysParsers {
     private val cpuProcRegex = Regex("""^\s*([\d.]+)%\s+(\d+)/([^:\s]+):""")
 
     fun parseCpuInfo(raw: String): CpuInfoResult {
-        var total = 0.0
+        var total: Double? = null
+        val isTruncated = raw.contains("<<TRUNCATED>>")
         val procs = mutableListOf<ProcessUsageEntry>()
         raw.lineSequence().forEach { line ->
             if (line.length > MAX_LINE_LENGTH) return@forEach
+            if (line.trim() == "<<TRUNCATED>>") return@forEach
             cpuTotalRegex.find(line)?.let { m ->
-                total = m.groupValues[1].toDoubleOrNull() ?: total
+                total = m.groupValues[1].toDoubleOrNull()?.coerceIn(0.0, 100.0)
             }
             cpuProcRegex.find(line)?.let { m ->
                 val pct = m.groupValues[1].toDoubleOrNull() ?: return@forEach
@@ -384,9 +467,15 @@ object DumpsysParsers {
                 }
             }
         }
+        val quality = when {
+            total == null && procs.isEmpty() -> ParseQuality.FAILED
+            total == null || isTruncated -> ParseQuality.PARTIAL
+            else -> ParseQuality.COMPLETE
+        }
         return CpuInfoResult(
-            totalCpuPct = total.coerceIn(0.0, 100.0),
-            topProcesses = procs.sortedByDescending { it.cpuPct }.take(15)
+            totalCpuPct = total,
+            topProcesses = procs.sortedByDescending { it.cpuPct }.take(15),
+            quality = quality
         )
     }
 

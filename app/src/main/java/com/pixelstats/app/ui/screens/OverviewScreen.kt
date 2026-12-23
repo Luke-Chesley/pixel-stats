@@ -183,29 +183,51 @@ fun OverviewScreen(
 
                     Spacer(Modifier.height(12.dp))
 
+                    val windowPrefix = if (aggregated.isFallbackSinceCharge) "24h*" else selectedWindow.shortLabel
+                    val avgLabel = if (aggregated.isChargingOnly) "$windowPrefix Chg Avg" else "$windowPrefix Avg"
+                    val peakLabel = if (aggregated.isChargingOnly) "$windowPrefix Chg Peak" else "$windowPrefix Peak"
+                    val avgValue = when {
+                        aggregated.hasDischargePower ->
+                            (if (aggregated.isPowerEstimated) "~" else "") + TelemetryFormatters.formatMw(aggregated.avgPowerMw)
+                        aggregated.isChargingOnly ->
+                            TelemetryFormatters.formatMw(aggregated.avgChargePowerMw)
+                        aggregated.sampleCount > 0 -> "—"
+                        snapshot.battery.currentAvailable ->
+                            TelemetryFormatters.formatMw(kotlin.math.abs(snapshot.battery.powerMw))
+                        else -> "—"
+                    }
+                    val peakValue = when {
+                        aggregated.hasDischargePower ->
+                            TelemetryFormatters.formatMw(aggregated.peakPowerMw)
+                        aggregated.isChargingOnly ->
+                            TelemetryFormatters.formatMw(aggregated.peakChargePowerMw)
+                        aggregated.sampleCount > 0 -> "—"
+                        snapshot.battery.currentAvailable ->
+                            TelemetryFormatters.formatMw(kotlin.math.abs(snapshot.battery.powerMw))
+                        else -> "—"
+                    }
+
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         MetricPill(
-                            label = "${if (aggregated.isFallbackSinceCharge) "24h*" else selectedWindow.shortLabel} Avg",
-                            value = TelemetryFormatters.formatMw(
-                                if (aggregated.sampleCount > 0) aggregated.avgPowerMw else kotlin.math.abs(snapshot.battery.powerMw)
-                            ),
+                            label = avgLabel,
+                            value = avgValue,
                             modifier = Modifier.weight(1f),
                             containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.72f)
                         )
                         MetricPill(
-                            label = "${if (aggregated.isFallbackSinceCharge) "24h*" else selectedWindow.shortLabel} Peak",
-                            value = TelemetryFormatters.formatMw(
-                                if (aggregated.sampleCount > 0) aggregated.peakPowerMw else kotlin.math.abs(snapshot.battery.powerMw)
-                            ),
+                            label = peakLabel,
+                            value = peakValue,
                             modifier = Modifier.weight(1f),
                             containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.72f)
                         )
                         MetricPill(
                             label = "Energy",
-                            value = String.format(Locale.US, "%.0f mWh", aggregated.totalEnergyMwh),
+                            value = if (aggregated.hasDischargePower) {
+                                String.format(Locale.US, "%.0f mWh", aggregated.totalEnergyMwh)
+                            } else "—",
                             modifier = Modifier.weight(1f),
                             containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.72f)
                         )
@@ -217,12 +239,15 @@ fun OverviewScreen(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
+                        val onPrefix = if (aggregated.isScreenOnRateEstimated) "~" else ""
+                        val offPrefix = if (aggregated.isScreenOffRateEstimated) "~" else ""
                         MetricPill(
                             label = "Screen-On Drain",
                             value = if (aggregated.screenOnAvgPowerMw > 0.0 || aggregated.screenOnDrainPctPerHr > 0.0) {
                                 String.format(
                                     Locale.US,
-                                    "%.1f%%/h • %s",
+                                    "%s%.1f%%/h • %s",
+                                    onPrefix,
                                     aggregated.screenOnDrainPctPerHr,
                                     TelemetryFormatters.formatMw(aggregated.screenOnAvgPowerMw)
                                 )
@@ -235,7 +260,8 @@ fun OverviewScreen(
                             value = if (aggregated.screenOffAvgPowerMw > 0.0 || aggregated.screenOffDrainPctPerHr > 0.0) {
                                 String.format(
                                     Locale.US,
-                                    "%.1f%%/h • %s",
+                                    "%s%.1f%%/h • %s",
+                                    offPrefix,
                                     aggregated.screenOffDrainPctPerHr,
                                     TelemetryFormatters.formatMw(aggregated.screenOffAvgPowerMw)
                                 )
@@ -244,11 +270,14 @@ fun OverviewScreen(
                             containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.6f)
                         )
                     }
-                    if (aggregated.transitionMinutes > 0.5 || aggregated.gapMinutes > 0.5) {
+                    if (aggregated.transitionMinutes > 0.5 || aggregated.gapMinutes > 0.5 || aggregated.missingPowerMinutes > 0.5) {
                         Spacer(Modifier.height(6.dp))
                         Text(
                             text = buildString {
                                 append(String.format(Locale.US, "Observed: %.0fm", aggregated.coveredMinutes))
+                                if (aggregated.missingPowerMinutes > 0.5) {
+                                    append(String.format(Locale.US, " • Missing %.0fm", aggregated.missingPowerMinutes))
+                                }
                                 if (aggregated.transitionMinutes > 0.5) {
                                     append(String.format(Locale.US, " • Mixed %.0fm", aggregated.transitionMinutes))
                                 }
@@ -276,7 +305,11 @@ fun OverviewScreen(
                 ) {
                     Column(modifier = Modifier.fillMaxWidth()) {
                         SectionHeader(
-                            title = "Hardware Power Rails (ODPM)",
+                            title = if (snapshot.railsAreConsumerEstimates) {
+                                "Subsystem Energy Consumers (Estimated)"
+                            } else {
+                                "Hardware Power Rails (ODPM)"
+                            },
                             subtitle = if (snapshot.railsWarmingUp) {
                                 "Warming up — collecting second timestamp for live mW deltas"
                             } else {
@@ -430,7 +463,10 @@ fun OverviewScreen(
                                 color = MaterialTheme.colorScheme.onSecondaryContainer
                             )
                             Text(
-                                text = "CPU ${TelemetryFormatters.formatDurationMs(self.healthSnapshotCpuMs)} • Avg poll ${
+                                text = "CPU ${
+                                    self.uidCpuMs?.let { TelemetryFormatters.formatDurationMs(it) }
+                                        ?: TelemetryFormatters.formatDurationMs(self.processCpuMs)
+                                } • Avg poll ${
                                     String.format(Locale.US, "%.0fms", self.avgSampleDurationMs)
                                 } • ${self.dbSizeKb} KB DB",
                                 style = MaterialTheme.typography.bodySmall,

@@ -80,8 +80,14 @@ class WidgetConfigActivity : ComponentActivity() {
         // Default to CANCELED if the user backs out before saving
         setResult(RESULT_CANCELED, Intent().putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, appWidgetId))
 
+        val providerInfo = AppWidgetManager.getInstance(this).getAppWidgetInfo(appWidgetId)
+        if (providerInfo == null || providerInfo.provider.packageName != packageName) {
+            finish()
+            return
+        }
+
         val app = application as PixelStatsApp
-        val detectedSize = detectWidgetSizeClass(appWidgetId)
+        val detectedSize = detectWidgetSizeClass(providerInfo.provider.className)
 
         setContent {
             PixelStatsTheme {
@@ -101,11 +107,10 @@ class WidgetConfigActivity : ComponentActivity() {
         }
     }
 
-    private fun detectWidgetSizeClass(appWidgetId: Int): String {
-        val provider = AppWidgetManager.getInstance(this).getAppWidgetInfo(appWidgetId)?.provider?.className
+    private fun detectWidgetSizeClass(providerClassName: String): String {
         return when {
-            provider?.contains("Medium") == true -> "medium"
-            provider?.contains("Large") == true -> "large"
+            providerClassName.contains("Medium") -> "medium"
+            providerClassName.contains("Large") -> "large"
             else -> "compact"
         }
     }
@@ -120,13 +125,30 @@ private fun WidgetConfigScreen(
     onSaved: () -> Unit
 ) {
     val scope = rememberCoroutineScope()
-    var config by remember { mutableStateOf(WidgetConfig(appWidgetId = appWidgetId, sizeClass = detectedSizeClass)) }
+    var config by remember {
+        mutableStateOf(
+            WidgetConfig.sanitize(WidgetConfig(appWidgetId = appWidgetId, sizeClass = detectedSizeClass))
+        )
+    }
     var loaded by remember { mutableStateOf(false) }
+    var saveError by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(appWidgetId) {
-        config = app.preferences.getWidgetConfig(appWidgetId, detectedSizeClass)
-            .copy(sizeClass = detectedSizeClass)
+        config = WidgetConfig.sanitize(
+            app.preferences.getWidgetConfig(appWidgetId, detectedSizeClass)
+                .copy(sizeClass = detectedSizeClass)
+        )
         loaded = true
+    }
+
+    val supportedCharts = remember(detectedSizeClass, config.primaryModule) {
+        WidgetConfig.supportedChartTypes(detectedSizeClass, config.primaryModule)
+    }
+    val supportedAggs = remember(config.primaryModule) {
+        WidgetConfig.supportedAggregations(config.primaryModule)
+    }
+    val supportsSplit = remember(detectedSizeClass) {
+        WidgetConfig.supportsScreenSplit(detectedSizeClass)
     }
 
     Scaffold(
@@ -143,25 +165,39 @@ private fun WidgetConfigScreen(
             )
         },
         bottomBar = {
-            Row(
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(16.dp),
-                horizontalArrangement = Arrangement.End
+                    .padding(16.dp)
             ) {
+                saveError?.let { msg ->
+                    Text(
+                        text = msg,
+                        color = MaterialTheme.colorScheme.error,
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.padding(bottom = 8.dp)
+                    )
+                }
                 Button(
                     enabled = loaded,
                     onClick = {
+                        saveError = null
                         scope.launch {
-                            app.preferences.saveWidgetConfig(config)
-                            val mgr = GlanceAppWidgetManager(app)
-                            val glanceId = mgr.getGlanceIdBy(appWidgetId)
-                            when (detectedSizeClass) {
-                                "medium" -> PixelStatsMediumWidget().update(app, glanceId)
-                                "large" -> PixelStatsLargeWidget().update(app, glanceId)
-                                else -> PixelStatsCompactWidget().update(app, glanceId)
+                            try {
+                                val sanitized = WidgetConfig.sanitize(config)
+                                app.preferences.saveWidgetConfig(sanitized)
+                                app.repository.invalidateWidgetCaches()
+                                val mgr = GlanceAppWidgetManager(app)
+                                val glanceId = mgr.getGlanceIdBy(appWidgetId)
+                                when (detectedSizeClass) {
+                                    "medium" -> PixelStatsMediumWidget().update(app, glanceId)
+                                    "large" -> PixelStatsLargeWidget().update(app, glanceId)
+                                    else -> PixelStatsCompactWidget().update(app, glanceId)
+                                }
+                                onSaved()
+                            } catch (t: Throwable) {
+                                saveError = "Could not save widget: ${t.message ?: "unexpected error"}"
                             }
-                            onSaved()
                         }
                     },
                     modifier = Modifier.fillMaxWidth()
@@ -186,6 +222,17 @@ private fun WidgetConfigScreen(
                     WidgetSurfaceStyle.HIGH_CONTRAST -> MaterialTheme.colorScheme.primaryContainer
                 }
                 val previewSeries = listOf(1.8f, 2.4f, 2.1f, 3.5f, 2.9f, 2.2f, 3.1f, 2.6f)
+                val previewSlices = listOf(
+                    com.pixelstats.app.domain.SubsystemPowerSlice("CPU", 800.0, 40.0, 3),
+                    com.pixelstats.app.domain.SubsystemPowerSlice("Display", 550.0, 27.5, 1),
+                    com.pixelstats.app.domain.SubsystemPowerSlice("Modem", 400.0, 20.0, 2),
+                    com.pixelstats.app.domain.SubsystemPowerSlice("GPU", 250.0, 12.5, 1)
+                )
+                val previewBadge = when {
+                    config.primaryModule == TelemetryModule.APP_DRAIN -> "Since charge"
+                    !WidgetConfig.supportsTimeWindow(config.primaryModule) -> "Live • ${config.aggregation.label}"
+                    else -> "${config.timeWindow.shortLabel} • ${config.aggregation.label}"
+                }
                 PixelCard(
                     modifier = Modifier.fillMaxWidth(),
                     containerColor = previewContainer
@@ -200,7 +247,7 @@ private fun WidgetConfigScreen(
                                 style = MaterialTheme.typography.labelLarge
                             )
                             Text(
-                                text = "${config.timeWindow.shortLabel} • ${config.aggregation.label}",
+                                text = previewBadge,
                                 style = MaterialTheme.typography.labelMedium,
                                 color = MaterialTheme.colorScheme.primary,
                                 fontWeight = FontWeight.Bold
@@ -228,7 +275,28 @@ private fun WidgetConfigScreen(
                                     modifier = Modifier.fillMaxWidth().height(48.dp)
                                 )
                             }
-                            else -> {
+                            WidgetChartType.RAIL_STACK -> {
+                                Text("CPU 800 mW", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+                                Spacer(Modifier.height(6.dp))
+                                com.pixelstats.app.ui.components.StackedSubsystemBar(slices = previewSlices)
+                            }
+                            WidgetChartType.STAT_GRID -> {
+                                Text("2.64 W", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
+                                Spacer(Modifier.height(6.dp))
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    config.visibleSecondaryModules().take(2).forEach { mod ->
+                                        com.pixelstats.app.ui.components.MetricPill(
+                                            label = mod.shortTitle,
+                                            value = "Live",
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                    }
+                                }
+                            }
+                            WidgetChartType.SPARKLINE -> {
                                 Text("2.64 W", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
                                 Spacer(Modifier.height(6.dp))
                                 SparklineChart(
@@ -239,7 +307,7 @@ private fun WidgetConfigScreen(
                         }
                         Spacer(Modifier.height(6.dp))
                         Text(
-                            text = "Tap widget on home screen → opens ${config.primaryModule.title} in Pixel Stats",
+                            text = "Sample preview • Tap widget on home screen to open ${config.primaryModule.title}",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -258,14 +326,14 @@ private fun WidgetConfigScreen(
                     TelemetryModule.entries.forEach { mod ->
                         FilterChip(
                             selected = config.primaryModule == mod,
-                            onClick = { config = config.copy(primaryModule = mod) },
+                            onClick = { config = WidgetConfig.sanitize(config.copy(primaryModule = mod)) },
                             label = { Text(mod.title) }
                         )
                     }
                 }
             }
 
-            // Chart Type Picker
+            // Chart Type Picker (filtered to supported choices for this widget size & module)
             item {
                 SectionHeader("Chart & Visual Style")
                 Spacer(Modifier.height(8.dp))
@@ -273,7 +341,7 @@ private fun WidgetConfigScreen(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    WidgetChartType.entries.forEach { type ->
+                    supportedCharts.forEach { type ->
                         FilterChip(
                             selected = config.chartType == type,
                             onClick = { config = config.copy(chartType = type) },
@@ -283,38 +351,53 @@ private fun WidgetConfigScreen(
                 }
             }
 
-            // Time Window Picker
-            item {
-                SectionHeader("History Window")
-                Spacer(Modifier.height(8.dp))
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    TimeWindow.entries.forEach { w ->
-                        FilterChip(
-                            selected = config.timeWindow == w,
-                            onClick = { config = config.copy(timeWindow = w) },
-                            label = { Text(w.label) }
-                        )
+            // Time Window Picker (hidden for modules fixed to Live or Since charge)
+            if (WidgetConfig.supportsTimeWindow(config.primaryModule)) {
+                item {
+                    SectionHeader("History Window")
+                    Spacer(Modifier.height(8.dp))
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        TimeWindow.entries.forEach { w ->
+                            FilterChip(
+                                selected = config.timeWindow == w,
+                                onClick = { config = config.copy(timeWindow = w) },
+                                label = { Text(w.label) }
+                            )
+                        }
                     }
+                }
+            } else {
+                item {
+                    SectionHeader(
+                        "History Window",
+                        if (config.primaryModule == TelemetryModule.APP_DRAIN) {
+                            "Per-app batterystats data always covers the period since last full charge"
+                        } else {
+                            "This module always displays the latest live reading"
+                        }
+                    )
                 }
             }
 
-            // Aggregation Mode Picker
-            item {
-                SectionHeader("Aggregation")
-                Spacer(Modifier.height(8.dp))
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    WidgetAggregation.entries.forEach { agg ->
-                        FilterChip(
-                            selected = config.aggregation == agg,
-                            onClick = { config = config.copy(aggregation = agg) },
-                            label = { Text(agg.label) }
-                        )
+            // Aggregation Mode Picker (filtered to supported choices for this module)
+            if (supportedAggs.size > 1) {
+                item {
+                    SectionHeader("Aggregation")
+                    Spacer(Modifier.height(8.dp))
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        supportedAggs.forEach { agg ->
+                            FilterChip(
+                                selected = config.aggregation == agg,
+                                onClick = { config = config.copy(aggregation = agg) },
+                                label = { Text(agg.label) }
+                            )
+                        }
                     }
                 }
             }
@@ -338,59 +421,63 @@ private fun WidgetConfigScreen(
             }
 
             // Secondary Modules (for Stat Grid, 4x2, 4x4)
-            item {
-                SectionHeader(
-                    "Secondary Stats (up to 3)",
-                    "Shown in Stat Grid, 4×2, and 4×4 widget layouts"
-                )
-                Spacer(Modifier.height(8.dp))
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    TelemetryModule.entries.forEach { mod ->
-                        val selected = mod in config.secondaryModules
-                        FilterChip(
-                            selected = selected,
-                            onClick = {
-                                val next = if (selected) {
-                                    (config.secondaryModules - mod).ifEmpty { listOf(mod) }
-                                } else {
-                                    (config.secondaryModules + mod).takeLast(3)
-                                }
-                                config = config.copy(secondaryModules = next)
-                            },
-                            label = { Text(mod.shortTitle) }
-                        )
+            if (detectedSizeClass != "compact" || config.chartType == WidgetChartType.STAT_GRID) {
+                item {
+                    SectionHeader(
+                        "Secondary Stats (up to 3)",
+                        "Shown in Stat Grid, 4×2, and 4×4 widget layouts"
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        TelemetryModule.entries.forEach { mod ->
+                            val selected = mod in config.secondaryModules
+                            FilterChip(
+                                selected = selected,
+                                onClick = {
+                                    val next = if (selected) {
+                                        (config.secondaryModules - mod).ifEmpty { listOf(mod) }
+                                    } else {
+                                        (config.secondaryModules + mod).takeLast(3)
+                                    }
+                                    config = config.copy(secondaryModules = next)
+                                },
+                                label = { Text(mod.shortTitle) }
+                            )
+                        }
                     }
                 }
             }
 
-            // Screen-On / Screen-Off Split Toggle
-            item {
-                PixelCard(modifier = Modifier.fillMaxWidth()) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "Show Screen-On / Off Drain Split",
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.Medium
-                            )
-                            Text(
-                                text = "Displays screen-on vs. screen-off %/h in widget footer",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
+            // Screen-On / Screen-Off Split Toggle (4x2 and 4x4 only)
+            if (supportsSplit) {
+                item {
+                    PixelCard(modifier = Modifier.fillMaxWidth()) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Show Screen-On / Off Drain Split",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Medium
+                                )
+                                Text(
+                                    text = "Displays screen-on vs. screen-off %/h in widget footer",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Spacer(Modifier.width(12.dp))
+                            Switch(
+                                checked = config.showScreenSplit,
+                                onCheckedChange = { config = config.copy(showScreenSplit = it) }
                             )
                         }
-                        Spacer(Modifier.width(12.dp))
-                        Switch(
-                            checked = config.showScreenSplit,
-                            onCheckedChange = { config = config.copy(showScreenSplit = it) }
-                        )
                     }
                 }
             }

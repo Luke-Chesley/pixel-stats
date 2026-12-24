@@ -1,8 +1,6 @@
 package com.pixelstats.app.ui.screens
 
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -64,7 +62,9 @@ fun PowerScreen(snapshot: LiveTelemetrySnapshot) {
                     ) {
                         MetricPill(
                             label = "Power",
-                            value = TelemetryFormatters.formatWatts(snapshot.battery.powerMw, showSign = true),
+                            value = if (snapshot.battery.currentAvailable) {
+                                TelemetryFormatters.formatWatts(snapshot.battery.powerMw, showSign = true)
+                            } else "—",
                             modifier = Modifier.weight(1f)
                         )
                         MetricPill(
@@ -74,7 +74,9 @@ fun PowerScreen(snapshot: LiveTelemetrySnapshot) {
                         )
                         MetricPill(
                             label = "Current",
-                            value = String.format(Locale.US, "%.0f mA", snapshot.battery.currentUa / 1000.0),
+                            value = if (snapshot.battery.currentAvailable) {
+                                String.format(Locale.US, "%.0f mA", snapshot.battery.currentUa / 1000.0)
+                            } else "—",
                             modifier = Modifier.weight(1f)
                         )
                     }
@@ -113,11 +115,22 @@ fun PowerScreen(snapshot: LiveTelemetrySnapshot) {
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         SectionHeader(
-                            title = "ODPM Hardware Power Rails",
-                            subtitle = if (snapshot.rails.isNotEmpty()) {
-                                "${snapshot.rails.size} sensors • hardware updates every ~20-30s"
+                            title = if (snapshot.railsAreConsumerEstimates) {
+                                "Subsystem Energy Consumers (Estimated)"
                             } else {
-                                "Waiting for PowerMonitor readings…"
+                                "ODPM Hardware Power Rails"
+                            },
+                            subtitle = when {
+                                snapshot.railsWarmingUp ->
+                                    "${snapshot.rails.size} sensors • warming up (waiting for second timestamp)"
+                                snapshot.rails.isNotEmpty() -> buildString {
+                                    append("${snapshot.rails.size} sensors")
+                                    if (snapshot.railsAreConsumerEstimates) append(" (estimated)")
+                                    snapshot.railsIntervalSec?.let {
+                                        append(String.format(Locale.US, " • %.0fs measured delta", it))
+                                    } ?: append(" • hardware updates ~20-30s")
+                                }
+                                else -> "Waiting for PowerMonitor readings…"
                             },
                             modifier = Modifier.weight(1f)
                         )
@@ -133,10 +146,14 @@ fun PowerScreen(snapshot: LiveTelemetrySnapshot) {
                         StackedSubsystemBar(slices = snapshot.subsystemSlices)
                     }
 
-                    val railsToShow = if (showAllRails) snapshot.rails else snapshot.rails.take(8)
+                    val railsToShow = remember(snapshot.rails, showAllRails) {
+                        if (showAllRails) snapshot.rails else snapshot.rails.take(8)
+                    }
                     if (railsToShow.isNotEmpty()) {
                         Spacer(Modifier.height(14.dp))
-                        val maxRailPower = railsToShow.maxOf { it.powerMw }.coerceAtLeast(1.0)
+                        val maxRailPower = remember(railsToShow) {
+                            railsToShow.maxOf { it.powerMw }.coerceAtLeast(1.0)
+                        }
                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             railsToShow.forEach { rail ->
                                 Column(modifier = Modifier.fillMaxWidth()) {
@@ -154,12 +171,12 @@ fun PowerScreen(snapshot: LiveTelemetrySnapshot) {
                                         )
                                         Spacer(Modifier.width(8.dp))
                                         Text(
-                                            text = if (rail.powerMw > 0.05) {
+                                            text = if (rail.hasLiveDelta) {
                                                 TelemetryFormatters.formatMw(rail.powerMw)
                                             } else {
                                                 String.format(Locale.US, "%.1f mWh", rail.energyUws / 3_600_000.0)
                                             },
-                                            style = MaterialTheme.typography.labelMedium,
+                                            style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
                                             fontWeight = FontWeight.SemiBold,
                                             color = MaterialTheme.colorScheme.primary
                                         )
@@ -167,8 +184,11 @@ fun PowerScreen(snapshot: LiveTelemetrySnapshot) {
                                     Spacer(Modifier.height(3.dp))
                                     LinearProgressIndicator(
                                         progress = {
-                                            if (rail.powerMw > 0.0) (rail.powerMw / maxRailPower).toFloat().coerceIn(0f, 1f)
-                                            else 0.05f
+                                            if (rail.hasLiveDelta) {
+                                                (rail.powerMw / maxRailPower).toFloat().coerceIn(0f, 1f)
+                                            } else {
+                                                0.05f
+                                            }
                                         },
                                         modifier = Modifier
                                             .fillMaxWidth()
@@ -191,19 +211,24 @@ fun PowerScreen(snapshot: LiveTelemetrySnapshot) {
                     Column(modifier = Modifier.fillMaxWidth()) {
                         SectionHeader(
                             title = "System Power Breakdown",
-                            subtitle = String.format(
-                                Locale.US,
-                                "Since full charge: %.1f mAh actual (%.1f mAh computed)",
-                                gb.actualDrainMah,
-                                gb.computedDrainMah
-                            )
+                            subtitle = buildString {
+                                append("Since full charge: ${gb.formatActualDrain()} actual ")
+                                append(String.format(Locale.US, "(%.1f mAh computed)", gb.computedDrainMah))
+                                if (gb.isTruncated) {
+                                    append(" • Partial dump")
+                                }
+                            }
                         )
                         Spacer(Modifier.height(10.dp))
-                        val sortedComps = gb.components.entries
-                            .filter { it.value >= 0.05 }
-                            .sortedByDescending { it.value }
-                            .take(10)
-                        val maxComp = sortedComps.maxOfOrNull { it.value }?.coerceAtLeast(0.1) ?: 1.0
+                        val sortedComps = remember(gb.components) {
+                            gb.components.entries
+                                .filter { it.value >= 0.05 }
+                                .sortedByDescending { it.value }
+                                .take(10)
+                        }
+                        val maxComp = remember(sortedComps) {
+                            sortedComps.maxOfOrNull { it.value }?.coerceAtLeast(0.1) ?: 1.0
+                        }
                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             sortedComps.forEach { (comp, totalMah) ->
                                 val onMah = gb.screenOnComponents[comp] ?: 0.0
@@ -246,12 +271,30 @@ fun PowerScreen(snapshot: LiveTelemetrySnapshot) {
         item {
             SectionHeader(
                 title = "Per-App Battery Usage",
-                subtitle = if (snapshot.topAppDrain.isNotEmpty()) {
-                    "${snapshot.topAppDrain.size} apps tracked since last charge"
-                } else {
-                    "Connect Shizuku to inspect per-app mAh and wakelock attribution"
+                subtitle = when {
+                    snapshot.topAppDrain.isNotEmpty() && snapshot.globalBreakdown.isTruncated ->
+                        "${snapshot.topAppDrain.size} apps shown • Partial list (batterystats hit size limit)"
+                    snapshot.topAppDrain.isNotEmpty() ->
+                        "${snapshot.topAppDrain.size} apps tracked since last charge (% of listed app drain)"
+                    else ->
+                        "Connect Shizuku to inspect per-app mAh and wakelock attribution"
                 }
             )
+        }
+
+        if (snapshot.globalBreakdown.isTruncated && snapshot.topAppDrain.isNotEmpty()) {
+            item {
+                PixelCard(
+                    modifier = Modifier.fillMaxWidth(),
+                    containerColor = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.55f)
+                ) {
+                    Text(
+                        text = "Warning: batterystats output was truncated before the end of the UID list. Totals and percentages reflect only the captured subset.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onErrorContainer
+                    )
+                }
+            }
         }
 
         if (snapshot.topAppDrain.isEmpty()) {
@@ -325,13 +368,15 @@ private fun AppDrainRowCard(entry: AppDrainEntry) {
                 Column(horizontalAlignment = Alignment.End) {
                     Text(
                         text = TelemetryFormatters.formatMah(entry.totalMah),
-                        style = MaterialTheme.typography.titleSmall,
+                        style = MaterialTheme.typography.titleSmall.copy(fontFeatureSettings = "tnum"),
                         fontWeight = FontWeight.Bold,
                         color = MaterialTheme.colorScheme.primary
                     )
                     Text(
-                        text = String.format(Locale.US, "%.1f%%", entry.sharePct),
-                        style = MaterialTheme.typography.labelSmall,
+                        text = entry.deviceSharePct?.let {
+                            String.format(Locale.US, "%.1f%% apps • %.1f%% dev", entry.sharePct, it)
+                        } ?: String.format(Locale.US, "%.1f%% apps", entry.sharePct),
+                        style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }

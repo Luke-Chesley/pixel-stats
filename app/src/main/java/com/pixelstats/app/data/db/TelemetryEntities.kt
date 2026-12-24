@@ -1,5 +1,6 @@
 package com.pixelstats.app.data.db
 
+import androidx.room.ColumnInfo
 import androidx.room.Entity
 import androidx.room.Index
 import androidx.room.PrimaryKey
@@ -25,21 +26,9 @@ data class TelemetrySampleEntity(
     val txBytesPerSec: Long,
     val skinTempC: Double,
     val socTempC: Double,
-    val thermalStatus: Int
-)
-
-@Entity(
-    tableName = "power_rail_samples",
-    indices = [Index(value = ["timestampMs"]), Index(value = ["subsystemGroup"])]
-)
-data class PowerRailSampleEntity(
-    @PrimaryKey(autoGenerate = true) val id: Long = 0L,
-    val timestampMs: Long,
-    val rawName: String,
-    val subsystemGroup: String,
-    val powerMw: Double,
-    val energyUws: Long,
-    val isScreenOn: Boolean
+    val thermalStatus: Int,
+    @ColumnInfo(defaultValue = "1") val currentValid: Boolean = true,
+    @ColumnInfo(defaultValue = "0") val cpuValid: Boolean = false
 )
 
 @Entity(

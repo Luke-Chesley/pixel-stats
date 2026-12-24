@@ -63,26 +63,34 @@ fun SelfAndSettingsScreen(
                 Column(modifier = Modifier.fillMaxWidth()) {
                     SectionHeader(
                         title = "Pixel Stats Self-Monitor",
-                        subtitle = "Tracks this app's own battery drain, CPU time, and polling footprint"
+                        subtitle = "App UID overhead only — Shizuku (uid 2000) and system services are billed separately by Android"
                     )
                     Spacer(Modifier.height(12.dp))
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
+                        val drainLabel = if (self.selfDeviceDrainSharePct != null) {
+                            "Own Drain (% of device)"
+                        } else {
+                            "Own Drain (% of apps)"
+                        }
+                        val drainPct = self.selfDeviceDrainSharePct ?: self.selfAppDrainSharePct
                         MetricPill(
-                            label = "Own Battery Drain",
+                            label = drainLabel,
                             value = self.selfBatteryMah?.let {
                                 "${TelemetryFormatters.formatMah(it)} (${
-                                    String.format(Locale.US, "%.2f%%", self.selfBatterySharePct ?: 0.0)
+                                    String.format(Locale.US, "%.2f%%", drainPct ?: 0.0)
                                 })"
                             } ?: "Needs Shizuku",
                             modifier = Modifier.weight(1f),
                             containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.72f)
                         )
                         MetricPill(
-                            label = "App CPU Time",
-                            value = TelemetryFormatters.formatDurationMs(self.healthSnapshotCpuMs),
+                            label = "UID CPU / Process CPU",
+                            value = "${self.uidCpuMs?.let { TelemetryFormatters.formatDurationMs(it) } ?: "—"} / ${
+                                TelemetryFormatters.formatDurationMs(self.processCpuMs)
+                            }",
                             modifier = Modifier.weight(1f),
                             containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.72f)
                         )
@@ -94,17 +102,23 @@ fun SelfAndSettingsScreen(
                     ) {
                         MetricPill(
                             label = "Wakelock Held",
-                            value = TelemetryFormatters.formatDurationMs(self.healthSnapshotWakelockMs),
+                            value = self.uidWakelockMs?.let { TelemetryFormatters.formatDurationMs(it) } ?: "—",
                             modifier = Modifier.weight(1f),
                             containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.72f)
                         )
                         MetricPill(
-                            label = "Avg Poll Cost",
+                            label = "Avg Poll Cost (incl. DB)",
                             value = String.format(Locale.US, "%.0f ms", self.avgSampleDurationMs),
                             modifier = Modifier.weight(1f),
                             containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.72f)
                         )
                     }
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        text = "Last timings: acquire ${self.lastAcquireMs}ms • db ${self.lastPersistMs}ms • diag ${self.lastDiagMs}ms",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.8f)
+                    )
                     Spacer(Modifier.height(8.dp))
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -117,8 +131,8 @@ fun SelfAndSettingsScreen(
                             containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.72f)
                         )
                         MetricPill(
-                            label = "Shizuku IPC",
-                            value = self.shizukuCommandsRun.toString(),
+                            label = "Shizuku (b/f)",
+                            value = "${self.shizukuCommandsRun} (${self.shizukuBinds}/${self.shizukuFailures})",
                             modifier = Modifier.weight(1f),
                             containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.72f)
                         )
@@ -208,18 +222,21 @@ fun SelfAndSettingsScreen(
                     }
                     Spacer(Modifier.height(8.dp))
                     Text(
-                        text = "Pixel Stats uses zero INTERNET permission and runs read-only diagnostics. On Android 17 (API 37), official Shizuku 13.6.0 can hang on service bind — community forks (e.g., thedjchi/Shizuku or Shizuku+) work cleanly.",
+                        text = "Pixel Stats declares zero INTERNET permission and runs fixed read-only diagnostics with stream filtering. Turning this off unbinds Shizuku immediately and clears live and cached privileged readings (local numeric time-series history follows 7-day retention).",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     Spacer(Modifier.height(10.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        if (snapshot.shizukuStatus == ShizukuStatus.PERMISSION_REQUIRED) {
+                        if (shizukuEnabled && snapshot.shizukuStatus == ShizukuStatus.PERMISSION_REQUIRED) {
                             Button(onClick = onRequestShizuku) {
                                 Text("Authorize Shizuku")
                             }
                         }
-                        OutlinedButton(onClick = onTestShizuku) {
+                        OutlinedButton(
+                            onClick = onTestShizuku,
+                            enabled = shizukuEnabled
+                        ) {
                             Text("Test Connection")
                         }
                     }

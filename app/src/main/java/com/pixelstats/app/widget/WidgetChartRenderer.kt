@@ -8,7 +8,9 @@ import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RectF
 import android.graphics.Shader
+import com.pixelstats.app.domain.AggregationEngine
 import com.pixelstats.app.domain.SubsystemPowerSlice
+import com.pixelstats.app.ui.components.subsystemColorArgb
 
 /**
  * Renders crisp anti-aliased charts into Bitmaps for Jetpack Glance home-screen widgets
@@ -16,16 +18,31 @@ import com.pixelstats.app.domain.SubsystemPowerSlice
  */
 object WidgetChartRenderer {
 
-    private val railPalette = intArrayOf(
-        Color.parseColor("#4285F4"), // CPU
-        Color.parseColor("#34A853"), // Display
-        Color.parseColor("#FBBC04"), // Modem
-        Color.parseColor("#EA4335"), // GPU
-        Color.parseColor("#A142F4"), // TPU / AI
-        Color.parseColor("#00ACC1"), // Wi-Fi & BT
-        Color.parseColor("#FF7043"), // Memory
-        Color.parseColor("#78909C")  // SoC / Other
-    )
+    internal fun prepareBarSeries(values: List<Float>, maxBars: Int = 14): List<Float> {
+        if (values.isEmpty()) return emptyList()
+        return AggregationEngine.downsample(values, maxBars)
+    }
+
+    private fun drawNoHistory(canvas: Canvas, w: Float, h: Float, trackColor: Int) {
+        val basePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = trackColor
+            strokeWidth = 3f
+            strokeCap = Paint.Cap.ROUND
+        }
+        canvas.drawLine(10f, h * 0.72f, w - 10f, h * 0.72f, basePaint)
+        val textColor = Color.argb(
+            maxOf(Color.alpha(trackColor), 160),
+            Color.red(trackColor),
+            Color.green(trackColor),
+            Color.blue(trackColor)
+        )
+        val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = textColor
+            textSize = (h * 0.24f).coerceIn(14f, 22f)
+            textAlign = Paint.Align.CENTER
+        }
+        canvas.drawText("No history", w / 2f, h * 0.56f, textPaint)
+    }
 
     fun renderSparkline(
         values: List<Float>,
@@ -39,47 +56,20 @@ object WidgetChartRenderer {
         val w = bmp.width.toFloat()
         val h = bmp.height.toFloat()
 
-        if (values.size < 2) {
-            val basePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = trackColor
-                strokeWidth = 4f
-                strokeCap = Paint.Cap.ROUND
-            }
-            canvas.drawLine(8f, h * 0.65f, w - 8f, h * 0.65f, basePaint)
+        val finiteValues = values.filter { it.isFinite() }
+        if (finiteValues.size < 2) {
+            drawNoHistory(canvas, w, h, trackColor)
             return bmp
         }
 
-        val minVal = values.minOrNull() ?: 0f
-        val maxVal = values.maxOrNull() ?: 1f
+        val minVal = finiteValues.minOrNull() ?: 0f
+        val maxVal = finiteValues.maxOrNull() ?: 1f
         val span = (maxVal - minVal).takeIf { it > 0.001f } ?: 1f
         val padX = 10f
         val padY = h * 0.14f
         val usableW = (w - padX * 2f).coerceAtLeast(1f)
         val usableH = (h - padY * 2f).coerceAtLeast(1f)
         val stepX = usableW / (values.size - 1).coerceAtLeast(1)
-
-        val linePath = Path()
-        val fillPath = Path()
-        var lastX = padX
-        var lastY = h - padY
-
-        values.forEachIndexed { idx, v ->
-            val x = padX + idx * stepX
-            val norm = ((v - minVal) / span).coerceIn(0f, 1f)
-            val y = h - padY - norm * usableH
-            if (idx == 0) {
-                linePath.moveTo(x, y)
-                fillPath.moveTo(x, h)
-                fillPath.lineTo(x, y)
-            } else {
-                linePath.lineTo(x, y)
-                fillPath.lineTo(x, y)
-            }
-            lastX = x
-            lastY = y
-        }
-        fillPath.lineTo(lastX, h)
-        fillPath.close()
 
         val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.FILL
@@ -93,8 +83,6 @@ object WidgetChartRenderer {
                 Shader.TileMode.CLAMP
             )
         }
-        canvas.drawPath(fillPath, fillPaint)
-
         val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = lineColor
             style = Paint.Style.STROKE
@@ -102,13 +90,63 @@ object WidgetChartRenderer {
             strokeCap = Paint.Cap.ROUND
             strokeJoin = Paint.Join.ROUND
         }
-        canvas.drawPath(linePath, strokePaint)
-
         val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = lineColor
             style = Paint.Style.FILL
         }
-        canvas.drawCircle(lastX, lastY, 7f, dotPaint)
+
+        var linePath: Path? = null
+        var fillPath: Path? = null
+        var segStartX = padX
+        var segLastX = padX
+        var segCount = 0
+        var lastFiniteX = padX
+        var lastFiniteY = h - padY
+
+        fun flushSegment() {
+            val lp = linePath
+            val fp = fillPath
+            if (lp != null && fp != null) {
+                if (segCount >= 2) {
+                    fp.lineTo(segLastX, h)
+                    fp.close()
+                    canvas.drawPath(fp, fillPaint)
+                    canvas.drawPath(lp, strokePaint)
+                } else {
+                    canvas.drawCircle(segStartX, lastFiniteY, 4.5f, dotPaint)
+                }
+            }
+            linePath = null
+            fillPath = null
+            segCount = 0
+        }
+
+        values.forEachIndexed { idx, v ->
+            if (!v.isFinite()) {
+                flushSegment()
+                return@forEachIndexed
+            }
+            val x = padX + idx * stepX
+            val norm = ((v - minVal) / span).coerceIn(0f, 1f)
+            val y = h - padY - norm * usableH
+            if (linePath == null) {
+                linePath = Path().apply { moveTo(x, y) }
+                fillPath = Path().apply {
+                    moveTo(x, h)
+                    lineTo(x, y)
+                }
+                segStartX = x
+            } else {
+                linePath!!.lineTo(x, y)
+                fillPath!!.lineTo(x, y)
+            }
+            segLastX = x
+            segCount++
+            lastFiniteX = x
+            lastFiniteY = y
+        }
+        flushSegment()
+        canvas.drawCircle(lastFiniteX, lastFiniteY, 7f, dotPaint)
 
         return bmp
     }
@@ -125,22 +163,29 @@ object WidgetChartRenderer {
         val w = bmp.width.toFloat()
         val h = bmp.height.toFloat()
 
-        val trimmed = if (values.isEmpty()) listOf(0.25f, 0.35f, 0.3f, 0.45f, 0.4f, 0.5f) else values.takeLast(14)
-        val maxVal = (trimmed.maxOrNull() ?: 1f).coerceAtLeast(0.001f)
+        val series = prepareBarSeries(values, maxBars = 14)
+        val finiteSeries = series.filter { it.isFinite() }
+        if (finiteSeries.isEmpty()) {
+            drawNoHistory(canvas, w, h, trackColor)
+            return bmp
+        }
+        val maxVal = (finiteSeries.maxOrNull() ?: 1f).coerceAtLeast(0.001f)
         val gap = 8f
-        val barW = ((w - gap * (trimmed.size - 1)) / trimmed.size).coerceAtLeast(6f)
+        val barW = ((w - gap * (series.size - 1)) / series.size).coerceAtLeast(6f)
         val radius = barW / 2f
 
         val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = trackColor }
         val fgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = barColor }
 
-        trimmed.forEachIndexed { idx, v ->
+        series.forEachIndexed { idx, v ->
             val left = idx * (barW + gap)
             val right = left + barW
-            val ratio = (v / maxVal).coerceIn(0.08f, 1f)
-            val top = h * (1f - ratio)
             canvas.drawRoundRect(RectF(left, 0f, right, h), radius, radius, bgPaint)
-            canvas.drawRoundRect(RectF(left, top, right, h), radius, radius, fgPaint)
+            if (v.isFinite()) {
+                val ratio = (v / maxVal).coerceIn(0.08f, 1f)
+                val top = h * (1f - ratio)
+                canvas.drawRoundRect(RectF(left, top, right, h), radius, radius, fgPaint)
+            }
         }
         return bmp
     }
@@ -207,7 +252,7 @@ object WidgetChartRenderer {
         visible.forEachIndexed { idx, slice ->
             val segW = (slice.sharePct / totalShare).toFloat() * w
             val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = railColor(slice.groupName, idx)
+                color = subsystemColorArgb(slice.groupName, idx)
             }
             val right = (cursorX + segW - gap).coerceAtLeast(cursorX + 4f)
             canvas.drawRect(cursorX, 0f, right.coerceAtMost(w), h, paint)
@@ -215,16 +260,5 @@ object WidgetChartRenderer {
         }
         canvas.restore()
         return bmp
-    }
-
-    private fun railColor(groupName: String, idx: Int): Int = when (groupName) {
-        "CPU" -> railPalette[0]
-        "Display" -> railPalette[1]
-        "Modem" -> railPalette[2]
-        "GPU" -> railPalette[3]
-        "TPU / AI" -> railPalette[4]
-        "Wi-Fi & BT" -> railPalette[5]
-        "Memory" -> railPalette[6]
-        else -> railPalette[idx % railPalette.size]
     }
 }

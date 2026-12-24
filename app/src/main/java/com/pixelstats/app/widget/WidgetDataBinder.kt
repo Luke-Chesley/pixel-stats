@@ -11,6 +11,7 @@ import kotlin.math.abs
 
 data class BoundWidgetModel(
     val title: String,
+    val windowLabel: String,
     val badge: String,
     val headlineValue: String,
     val subValue: String,
@@ -28,20 +29,37 @@ object WidgetDataBinder {
         agg: AggregatedStats
     ): BoundWidgetModel {
         val primary = resolveModuleValue(config.primaryModule, config.aggregation, snapshot, agg)
-        val secondaries = config.secondaryModules.take(3).map { mod ->
+        val secondaries = config.visibleSecondaryModules().map { mod ->
             val v = resolveModuleValue(mod, WidgetAggregation.LIVE, snapshot, agg)
             mod.shortTitle to v.headline
         }
+        val onPrefix = if (agg.isScreenOnRateEstimated) "~" else ""
+        val offPrefix = if (agg.isScreenOffRateEstimated) "~" else ""
         val screenSplit = String.format(
             Locale.US,
-            "On %.1f%%/h • Off %.1f%%/h",
+            "On %s%.1f%%/h • Off %s%.1f%%/h",
+            onPrefix,
             agg.screenOnDrainPctPerHr,
+            offPrefix,
             agg.screenOffDrainPctPerHr
         )
 
+        val windowLabel = when {
+            config.primaryModule == TelemetryModule.APP_DRAIN -> "Since charge"
+            !WidgetConfig.supportsTimeWindow(config.primaryModule) -> "Live"
+            agg.isFallbackSinceCharge -> "24h*"
+            else -> config.timeWindow.shortLabel
+        }
+        val badge = if (config.primaryModule == TelemetryModule.APP_DRAIN) {
+            "Since charge"
+        } else {
+            "$windowLabel • ${config.aggregation.label}"
+        }
+
         return BoundWidgetModel(
             title = config.primaryModule.title,
-            badge = "${config.timeWindow.shortLabel} • ${config.aggregation.label}",
+            windowLabel = windowLabel,
+            badge = badge,
             headlineValue = primary.headline,
             subValue = primary.subtitle,
             gaugeProgress = primary.gaugeProgress,
@@ -65,20 +83,30 @@ object WidgetDataBinder {
         agg: AggregatedStats
     ): ModulePresentation = when (module) {
         TelemetryModule.POWER -> {
-            val headline = when (aggregation) {
-                WidgetAggregation.LIVE -> TelemetryFormatters.formatWatts(snapshot.battery.powerMw, showSign = true)
-                WidgetAggregation.AVG -> TelemetryFormatters.formatMw(
-                    if (agg.sampleCount > 0) agg.avgPowerMw else abs(snapshot.battery.powerMw)
-                )
-                WidgetAggregation.PEAK -> TelemetryFormatters.formatMw(
-                    if (agg.sampleCount > 0) agg.peakPowerMw else abs(snapshot.battery.powerMw)
-                )
-                WidgetAggregation.TOTAL -> String.format(Locale.US, "%.0f mWh", agg.totalEnergyMwh)
-            }
-            val sub = if (agg.sampleCount > 0) {
-                "Avg ${TelemetryFormatters.formatMw(agg.avgPowerMw)} • Pk ${TelemetryFormatters.formatMw(agg.peakPowerMw)}"
+            val headline = if (!snapshot.battery.currentAvailable && aggregation == WidgetAggregation.LIVE) {
+                "—"
             } else {
-                "${snapshot.battery.levelPct}% • ${snapshot.battery.chargeSource}"
+                when (aggregation) {
+                    WidgetAggregation.LIVE -> TelemetryFormatters.formatWatts(snapshot.battery.powerMw, showSign = true)
+                    WidgetAggregation.AVG -> when {
+                        agg.hasDischargePower -> TelemetryFormatters.formatMw(agg.avgPowerMw)
+                        agg.isChargingOnly -> "Chg ${TelemetryFormatters.formatMw(agg.avgChargePowerMw)}"
+                        agg.sampleCount > 0 -> "—"
+                        else -> TelemetryFormatters.formatMw(abs(snapshot.battery.powerMw))
+                    }
+                    WidgetAggregation.PEAK -> when {
+                        agg.hasDischargePower -> TelemetryFormatters.formatMw(agg.peakPowerMw)
+                        agg.isChargingOnly -> "Chg ${TelemetryFormatters.formatMw(agg.peakChargePowerMw)}"
+                        agg.sampleCount > 0 -> "—"
+                        else -> TelemetryFormatters.formatMw(abs(snapshot.battery.powerMw))
+                    }
+                    WidgetAggregation.TOTAL -> String.format(Locale.US, "%.0f mWh", agg.totalEnergyMwh)
+                }
+            }
+            val sub = when {
+                agg.hasDischargePower -> "Avg ${TelemetryFormatters.formatMw(agg.avgPowerMw)} • Pk ${TelemetryFormatters.formatMw(agg.peakPowerMw)}"
+                agg.isChargingOnly -> "Charging • Avg ${TelemetryFormatters.formatMw(agg.avgChargePowerMw)}"
+                else -> "${snapshot.battery.levelPct}% • ${snapshot.battery.chargeSource}"
             }
             ModulePresentation(
                 headline = headline,
@@ -93,9 +121,10 @@ object WidgetDataBinder {
                 WidgetAggregation.TOTAL -> TelemetryFormatters.formatMah(agg.totalDrainMah)
                 else -> "${snapshot.battery.levelPct}%"
             }
-            val sub = "${TelemetryFormatters.formatWatts(snapshot.battery.powerMw, true)} • ${
-                TelemetryFormatters.formatTemp(snapshot.battery.tempC)
-            }"
+            val powerStr = if (snapshot.battery.currentAvailable) {
+                TelemetryFormatters.formatWatts(snapshot.battery.powerMw, true)
+            } else "—"
+            val sub = "$powerStr • ${TelemetryFormatters.formatTemp(snapshot.battery.tempC)}"
             ModulePresentation(
                 headline = headline,
                 subtitle = sub,
@@ -106,46 +135,52 @@ object WidgetDataBinder {
 
         TelemetryModule.POWER_RAILS -> {
             val top = snapshot.subsystemSlices.firstOrNull()
-            val headline = top?.let {
-                if (it.powerMw > 0.5) "${it.groupName} ${TelemetryFormatters.formatMw(it.powerMw)}"
-                else "${it.groupName} ${String.format(Locale.US, "%.0f%%", it.sharePct)}"
-            } ?: "${snapshot.rails.size} rails"
-            val sub = snapshot.subsystemSlices.take(3).joinToString(" • ") {
-                "${it.groupName} ${String.format(Locale.US, "%.0f%%", it.sharePct)}"
-            }.ifBlank { "ODPM hardware meters" }
+            val headline = when {
+                top != null -> "${top.groupName} ${TelemetryFormatters.formatMw(top.powerMw)}"
+                snapshot.railsWarmingUp -> "Warming up"
+                else -> "${snapshot.rails.size} rails"
+            }
+            val sub = when {
+                snapshot.subsystemSlices.isNotEmpty() -> snapshot.subsystemSlices.take(3).joinToString(" • ") {
+                    "${it.groupName} ${String.format(Locale.US, "%.0f%%", it.sharePct)}"
+                }
+                snapshot.railsWarmingUp -> "Collecting second sample"
+                snapshot.railsAreConsumerEstimates -> "Estimated consumers"
+                else -> "ODPM hardware meters"
+            }
             ModulePresentation(
                 headline = headline,
                 subtitle = sub,
                 gaugeProgress = ((top?.sharePct ?: 0.0) / 100.0).toFloat().coerceIn(0f, 1f),
-                series = agg.powerSeriesMw
+                series = emptyList()
             )
         }
 
         TelemetryModule.APP_DRAIN -> {
             val top = snapshot.topAppDrain.firstOrNull()
             val headline = top?.let { TelemetryFormatters.formatMah(it.totalMah) } ?: "—"
-            val sub = top?.let { "${it.appLabel} (${String.format(Locale.US, "%.0f%%", it.sharePct)})" }
+            val sub = top?.let { "${it.appLabel} (${String.format(Locale.US, "%.0f%%", it.sharePct)} apps)" }
                 ?: "Authorize Shizuku"
             ModulePresentation(
                 headline = headline,
                 subtitle = sub,
                 gaugeProgress = ((top?.sharePct ?: 0.0) / 100.0).toFloat().coerceIn(0f, 1f),
-                series = agg.powerSeriesMw
+                series = snapshot.topAppDrain.take(8).map { it.sharePct.toFloat() }
             )
         }
 
         TelemetryModule.CPU -> {
-            val value = when (aggregation) {
-                WidgetAggregation.AVG -> if (agg.sampleCount > 0) agg.avgCpuPct else snapshot.cpuLoadPct
-                WidgetAggregation.PEAK -> agg.cpuSeriesPct.maxOrNull()?.toDouble() ?: snapshot.cpuLoadPct
-                else -> snapshot.cpuLoadPct
+            val value: Double? = when (aggregation) {
+                WidgetAggregation.AVG -> if (agg.hasCpuHistory) agg.avgCpuPct else snapshot.measuredCpuLoadPct
+                WidgetAggregation.PEAK -> if (agg.hasCpuHistory) agg.peakCpuPct else snapshot.measuredCpuLoadPct
+                else -> snapshot.measuredCpuLoadPct
             }
             ModulePresentation(
-                headline = String.format(Locale.US, "%.0f%%", value),
+                headline = value?.let { String.format(Locale.US, "%.0f%%", it) } ?: "—",
                 subtitle = snapshot.cpuHeadroomPct?.let {
                     String.format(Locale.US, "Headroom %.0f%%", it)
-                } ?: (snapshot.topCpuProcesses.firstOrNull()?.name ?: "System load"),
-                gaugeProgress = (value / 100.0).toFloat().coerceIn(0f, 1f),
+                } ?: (snapshot.topCpuProcesses.firstOrNull()?.name ?: "Requires Shizuku"),
+                gaugeProgress = ((value ?: 0.0) / 100.0).toFloat().coerceIn(0f, 1f),
                 series = agg.cpuSeriesPct
             )
         }
@@ -153,6 +188,7 @@ object WidgetDataBinder {
         TelemetryModule.RAM -> {
             val pct = when (aggregation) {
                 WidgetAggregation.AVG -> if (agg.sampleCount > 0) agg.avgRamPct else snapshot.memory.pressurePct
+                WidgetAggregation.PEAK -> if (agg.sampleCount > 0) agg.peakRamPct else snapshot.memory.pressurePct
                 else -> snapshot.memory.pressurePct
             }
             ModulePresentation(
@@ -203,16 +239,16 @@ object WidgetDataBinder {
                 headline = String.format(Locale.US, "%.0f%%", snapshot.storage.usedPct),
                 subtitle = String.format(Locale.US, "%.0f GB free", snapshot.storage.freeGb),
                 gaugeProgress = (snapshot.storage.usedPct / 100.0).toFloat().coerceIn(0f, 1f),
-                series = listOf(snapshot.storage.usedPct.toFloat())
+                series = emptyList()
             )
         }
 
         TelemetryModule.BLUETOOTH -> {
-            val first = snapshot.bluetoothDevices.firstOrNull()
+            val connected = snapshot.bluetoothDevices.filter { it.connected }
+            val first = connected.firstOrNull()
             ModulePresentation(
-                headline = first?.batteryPct?.let { "$it%" }
-                    ?: "${snapshot.bluetoothDevices.count { it.connected }} linked",
-                subtitle = first?.name ?: "No BT battery data",
+                headline = first?.batteryPct?.let { "$it%" } ?: "${connected.size} linked",
+                subtitle = first?.name ?: "No connected BT device",
                 gaugeProgress = ((first?.batteryPct ?: 0) / 100f).coerceIn(0f, 1f),
                 series = emptyList()
             )
@@ -220,11 +256,14 @@ object WidgetDataBinder {
 
         TelemetryModule.SELF_MONITOR -> {
             val self = snapshot.selfMonitor
+            val cpuStr = self.uidCpuMs?.let { TelemetryFormatters.formatDurationMs(it) }
+                ?: TelemetryFormatters.formatDurationMs(self.processCpuMs)
             ModulePresentation(
                 headline = self.selfBatteryMah?.let { TelemetryFormatters.formatMah(it) }
                     ?: String.format(Locale.US, "%.0f ms", self.avgSampleDurationMs),
-                subtitle = "CPU ${TelemetryFormatters.formatDurationMs(self.healthSnapshotCpuMs)} • ${self.dbSizeKb} KB",
-                gaugeProgress = ((self.selfBatterySharePct ?: 0.5) / 10.0).toFloat().coerceIn(0.02f, 1f),
+                subtitle = "CPU $cpuStr • ${self.dbSizeKb} KB",
+                gaugeProgress = ((self.selfDeviceDrainSharePct ?: self.selfAppDrainSharePct ?: 0.5) / 10.0)
+                    .toFloat().coerceIn(0.02f, 1f),
                 series = agg.selfOverheadSeriesMs
             )
         }

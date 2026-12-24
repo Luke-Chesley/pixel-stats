@@ -41,7 +41,7 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
     val shizukuEnabled: StateFlow<Boolean> = repo.prefs.shizukuEnabled.stateIn(
         scope = viewModelScope,
         started = SharingStarted.WhileSubscribed(5_000L),
-        initialValue = true
+        initialValue = false
     )
 
     private val _selectedWindow = MutableStateFlow(TimeWindow.ONE_HOUR)
@@ -52,7 +52,7 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
     )
     val aggregated: StateFlow<AggregatedStats> = _aggregated.asStateFlow()
 
-    // In-memory rolling live ring buffer (last 60 ticks while foreground app is open)
+    // In-memory rolling live ring buffer (last 40 ticks while foreground app is open)
     private val _livePowerRing = MutableStateFlow<List<Float>>(emptyList())
     val livePowerRing: StateFlow<List<Float>> = _livePowerRing.asStateFlow()
 
@@ -63,8 +63,29 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
     val placedWidgets: StateFlow<List<WidgetConfig>> = _placedWidgets.asStateFlow()
 
     private var pollingJob: Job? = null
+    private var aggregationJob: Job? = null
+    private var manualRefreshJob: Job? = null
+    private var currentTab: Int = 0
+
+    fun setActiveTab(tab: Int) {
+        val next = tab.coerceIn(0, 3)
+        if (currentTab == next) return
+        currentTab = next
+        repo.setActiveTab(next)
+        if (pollingJob?.isActive == true) {
+            viewModelScope.launch {
+                val snap = repo.collectSample(
+                    forceDeepShizuku = false,
+                    persistToDb = false,
+                    isBackground = false
+                )
+                appendLiveRings(snap)
+            }
+        }
+    }
 
     fun startForegroundPolling() {
+        repo.shizuku.setForegroundActive(true)
         if (pollingJob?.isActive == true) return
         pollingJob = viewModelScope.launch {
             var tick = 0
@@ -76,49 +97,61 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
                 )
                 appendLiveRings(snap)
                 if (tick % 3 == 0) {
-                    refreshAggregation()
+                    refreshAggregation(_selectedWindow.value)
                     refreshPlacedWidgets()
                 }
                 tick++
-                delay(2_500L)
+                delay(pollingProfile.value.foregroundPollMs.coerceAtLeast(1_500L))
             }
         }
     }
 
     fun stopForegroundPolling() {
+        repo.shizuku.setForegroundActive(false)
         pollingJob?.cancel()
         pollingJob = null
     }
 
     fun selectWindow(window: TimeWindow) {
         _selectedWindow.value = window
-        viewModelScope.launch { refreshAggregation() }
+        aggregationJob?.cancel()
+        aggregationJob = viewModelScope.launch {
+            refreshAggregation(window)
+        }
     }
 
     fun forceRefreshNow() {
-        viewModelScope.launch {
+        if (manualRefreshJob?.isActive == true) return
+        manualRefreshJob = viewModelScope.launch {
+            repo.shizuku.clearBackoff()
             val snap = repo.collectSample(
                 forceDeepShizuku = true,
                 persistToDb = true,
                 isBackground = false
             )
             appendLiveRings(snap)
-            refreshAggregation()
+            refreshAggregation(_selectedWindow.value)
             refreshPlacedWidgets()
             updateAllHomeWidgets()
         }
     }
 
     fun requestShizukuPermission() {
+        if (!shizukuEnabled.value) return
+        repo.shizuku.clearBackoff()
         repo.shizuku.requestPermission()
         viewModelScope.launch {
             delay(1_200L)
-            forceRefreshNow()
+            if (shizukuEnabled.value) {
+                forceRefreshNow()
+            }
         }
     }
 
     fun testShizukuConnection() {
+        if (!shizukuEnabled.value) return
         viewModelScope.launch {
+            repo.shizuku.clearBackoff()
             repo.shizuku.ensureConnected()
             forceRefreshNow()
         }
@@ -133,8 +166,13 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun setShizukuEnabled(enabled: Boolean) {
         viewModelScope.launch {
-            repo.prefs.setShizukuEnabled(enabled)
-            if (enabled) forceRefreshNow()
+            repo.setShizukuEnabledPreference(enabled)
+            if (enabled) {
+                forceRefreshNow()
+            } else {
+                repo.collectSample(forceDeepShizuku = false, persistToDb = false, isBackground = false)
+                updateAllHomeWidgets()
+            }
         }
     }
 
@@ -145,17 +183,17 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    private suspend fun refreshAggregation() {
-        _aggregated.value = repo.getAggregatedStats(_selectedWindow.value)
+    private suspend fun refreshAggregation(requestedWindow: TimeWindow) {
+        val stats = repo.getAggregatedStats(requestedWindow)
+        if (_selectedWindow.value == requestedWindow) {
+            _aggregated.value = stats
+        }
     }
 
     private suspend fun updateAllHomeWidgets() {
-        try {
-            PixelStatsCompactWidget().updateAll(app)
-            PixelStatsMediumWidget().updateAll(app)
-            PixelStatsLargeWidget().updateAll(app)
-        } catch (_: Throwable) {
-        }
+        runCatching { PixelStatsCompactWidget().updateAll(app) }
+        runCatching { PixelStatsMediumWidget().updateAll(app) }
+        runCatching { PixelStatsLargeWidget().updateAll(app) }
     }
 
     private fun appendLiveRings(snap: LiveTelemetrySnapshot) {

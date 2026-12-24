@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.net.ConnectivityManager
+import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.TrafficStats
 import android.net.wifi.WifiInfo
@@ -29,16 +30,288 @@ import com.pixelstats.app.domain.PowerRailReading
 import com.pixelstats.app.domain.StorageSnapshot
 import com.pixelstats.app.domain.SubsystemPowerSlice
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.net.Inet4Address
 import java.net.NetworkInterface
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.coroutines.resume
-import kotlin.math.abs
+
+internal object BatteryFlowCalculator {
+    data class FlowResult(
+        val currentUa: Long,
+        val powerMw: Double,
+        val currentAvailable: Boolean
+    )
+
+    /**
+     * Converts Android BATTERY_PROPERTY_CURRENT_NOW (positive = into battery / charging,
+     * negative = out of battery / discharging) to the app convention
+     * (positive = net discharge, negative = net charge) without overwriting direction
+     * using charger plugged status.
+     */
+    fun compute(rawCurrentUa: Long, voltageMv: Int): FlowResult {
+        if (rawCurrentUa == Long.MIN_VALUE) {
+            return FlowResult(currentUa = 0L, powerMw = 0.0, currentAvailable = false)
+        }
+        val netDischargeUa = if (rawCurrentUa == Long.MAX_VALUE) -Long.MAX_VALUE else -rawCurrentUa
+        val powerMw = (voltageMv / 1000.0) * (netDischargeUa / 1000.0)
+        return FlowResult(currentUa = netDischargeUa, powerMw = powerMw, currentAvailable = true)
+    }
+}
+
+internal object PowerMonitorAggregator {
+    const val STALE_RAIL_MS = 120_000L
+
+    data class RailState(
+        val energyUws: Long,
+        val timestampMs: Long,
+        val powerMw: Double,
+        val hasLiveDelta: Boolean,
+        val updatedElapsedMs: Long,
+        val lastDeltaSec: Double? = null
+    )
+
+    data class RawMonitorReading(
+        val rawName: String,
+        val isConsumer: Boolean,
+        val energyUws: Long,
+        val timestampMs: Long
+    )
+
+    data class AggregateResult(
+        val rails: List<PowerRailReading>,
+        val slices: List<SubsystemPowerSlice>,
+        val isWarmingUp: Boolean,
+        val intervalSec: Double?,
+        val usingConsumerFallback: Boolean = false
+    )
+
+    val EMPTY = AggregateResult(
+        rails = emptyList(),
+        slices = emptyList(),
+        isWarmingUp = false,
+        intervalSec = null,
+        usingConsumerFallback = false
+    )
+
+    fun aggregate(
+        readings: List<RawMonitorReading>,
+        prevStates: MutableMap<String, RailState>,
+        nowElapsedMs: Long
+    ): AggregateResult {
+        val result = mutableListOf<PowerRailReading>()
+
+        for (r in readings) {
+            if (r.energyUws < 0L) continue
+            val meta = PixelHardwareCatalog.resolveRail(r.rawName)
+            val prev = prevStates[r.rawName]
+            val state: RailState = when {
+                prev == null -> {
+                    // First observation: record baseline only (do not show boot-cumulative as live mW)
+                    RailState(
+                        energyUws = r.energyUws,
+                        timestampMs = r.timestampMs,
+                        powerMw = 0.0,
+                        hasLiveDelta = false,
+                        updatedElapsedMs = nowElapsedMs,
+                        lastDeltaSec = null
+                    )
+                }
+                r.timestampMs > prev.timestampMs && r.energyUws < prev.energyUws -> {
+                    // Hardware counter reset / wrap: re-baseline cleanly
+                    RailState(
+                        energyUws = r.energyUws,
+                        timestampMs = r.timestampMs,
+                        powerMw = 0.0,
+                        hasLiveDelta = false,
+                        updatedElapsedMs = nowElapsedMs,
+                        lastDeltaSec = null
+                    )
+                }
+                r.timestampMs > prev.timestampMs -> {
+                    val deltaSec = (r.timestampMs - prev.timestampMs) / 1000.0
+                    if (deltaSec >= 0.5) {
+                        val deltaUws = r.energyUws - prev.energyUws
+                        val mw = (deltaUws / 1000.0) / deltaSec
+                        RailState(
+                            energyUws = r.energyUws,
+                            timestampMs = r.timestampMs,
+                            powerMw = mw,
+                            hasLiveDelta = true,
+                            updatedElapsedMs = nowElapsedMs,
+                            lastDeltaSec = deltaSec
+                        )
+                    } else {
+                        prev
+                    }
+                }
+                (nowElapsedMs - prev.updatedElapsedMs) > STALE_RAIL_MS -> {
+                    prev.copy(powerMw = 0.0, hasLiveDelta = false, lastDeltaSec = null)
+                }
+                else -> prev
+            }
+            prevStates[r.rawName] = state
+
+            result += PowerRailReading(
+                rawName = r.rawName,
+                displayName = meta.displayName,
+                subsystemGroup = meta.subsystemGroup,
+                energyUws = r.energyUws,
+                powerMw = state.powerMw,
+                isEstimatedConsumer = r.isConsumer,
+                hasLiveDelta = state.hasLiveDelta
+            )
+        }
+
+        val sortedRails = result.sortedWith(
+            compareByDescending<PowerRailReading> { it.hasLiveDelta }
+                .thenByDescending { it.powerMw }
+                .thenByDescending { it.energyUws }
+        )
+
+        // Keep physical ODPM measurement rails strictly separate from modeled EnergyConsumers,
+        // and exclude total-bus channels to avoid double counting.
+        val nonTotalMeasurements = sortedRails.filter {
+            !it.isEstimatedConsumer && it.subsystemGroup != "Total Bus"
+        }
+        val nonTotalConsumers = sortedRails.filter {
+            it.isEstimatedConsumer && it.subsystemGroup != "Total Bus"
+        }
+        val usingConsumers = nonTotalMeasurements.isEmpty() && nonTotalConsumers.isNotEmpty()
+        val sourceRails = if (!usingConsumers) nonTotalMeasurements else nonTotalConsumers
+        val liveSource = sourceRails.filter { it.hasLiveDelta }
+
+        if (liveSource.isEmpty()) {
+            return AggregateResult(
+                rails = sortedRails,
+                slices = emptyList(),
+                isWarmingUp = sourceRails.isNotEmpty(),
+                intervalSec = null,
+                usingConsumerFallback = usingConsumers
+            )
+        }
+
+        val selectedIntervalSec = liveSource.mapNotNull { prevStates[it.rawName]?.lastDeltaSec }.maxOrNull()
+        val byGroup = liveSource.groupBy { it.subsystemGroup }
+        val totalPower = byGroup.values.sumOf { list -> list.sumOf { it.powerMw } }
+        val slices = byGroup.map { (group, list) ->
+            val groupMw = list.sumOf { it.powerMw }
+            val share = if (totalPower > 0.01) (groupMw / totalPower * 100.0) else 0.0
+            SubsystemPowerSlice(
+                groupName = group,
+                powerMw = groupMw,
+                sharePct = share.coerceIn(0.0, 100.0),
+                railCount = list.size
+            )
+        }.sortedByDescending { it.powerMw }
+
+        return AggregateResult(
+            rails = sortedRails,
+            slices = slices,
+            isWarmingUp = false,
+            intervalSec = selectedIntervalSec,
+            usingConsumerFallback = usingConsumers
+        )
+    }
+}
+
+/**
+ * Coordinates PowerMonitor discovery, error backoff, and 120s staleness expiry so repeated
+ * read failures never hammer SystemHealthManager or leave stale watts displayed indefinitely.
+ */
+internal class RailPollCoordinator<M>(
+    private val normalIntervalMs: Long = 15_000L,
+    private val emptyDiscoveryCacheMs: Long = 60_000L,
+    private val maxStaleMs: Long = PowerMonitorAggregator.STALE_RAIL_MS
+) {
+    private var cachedMonitors: List<M> = emptyList()
+    private var lastDiscoveryAttemptMs: Long = 0L
+    private var lastAttemptElapsedMs: Long = 0L
+    private var lastValidElapsedMs: Long = 0L
+    private var consecutiveFailures: Int = 0
+    private val prevRailEnergy = ConcurrentHashMap<String, PowerMonitorAggregator.RailState>()
+    private var cachedResult: PowerMonitorAggregator.AggregateResult = PowerMonitorAggregator.EMPTY
+
+    @Synchronized
+    private fun expireIfStale(nowMs: Long) {
+        if (lastValidElapsedMs > 0L && (nowMs - lastValidElapsedMs) > maxStaleMs) {
+            cachedResult = PowerMonitorAggregator.EMPTY
+            prevRailEnergy.replaceAll { _, state ->
+                state.copy(powerMw = 0.0, hasLiveDelta = false, lastDeltaSec = null)
+            }
+        }
+    }
+
+    private fun currentRetryIntervalMs(): Long = when (consecutiveFailures) {
+        0 -> normalIntervalMs
+        1 -> maxOf(normalIntervalMs, 30_000L)
+        else -> maxOf(normalIntervalMs, 60_000L)
+    }
+
+    suspend fun poll(
+        nowMs: Long,
+        forceRefresh: Boolean,
+        discover: suspend () -> List<M>,
+        readReadings: suspend (List<M>) -> List<PowerMonitorAggregator.RawMonitorReading>?
+    ): PowerMonitorAggregator.AggregateResult {
+        expireIfStale(nowMs)
+
+        val intervalMs = currentRetryIntervalMs()
+        if (!forceRefresh && lastAttemptElapsedMs > 0L && (nowMs - lastAttemptElapsedMs) < intervalMs) {
+            return cachedResult
+        }
+
+        val monitors = synchronized(this) { cachedMonitors }.ifEmpty {
+            if (!forceRefresh && lastDiscoveryAttemptMs > 0L && (nowMs - lastDiscoveryAttemptMs) < emptyDiscoveryCacheMs) {
+                return cachedResult
+            }
+            synchronized(this) { lastDiscoveryAttemptMs = nowMs }
+            val discovered = discover()
+            synchronized(this) {
+                if (discovered.isNotEmpty()) {
+                    cachedMonitors = discovered
+                } else {
+                    lastAttemptElapsedMs = nowMs
+                    consecutiveFailures++
+                }
+            }
+            discovered
+        }
+        if (monitors.isEmpty()) {
+            expireIfStale(nowMs)
+            return cachedResult
+        }
+
+        val rawReadings = readReadings(monitors)
+        return synchronized(this) {
+            lastAttemptElapsedMs = nowMs
+            if (rawReadings == null || rawReadings.isEmpty()) {
+                consecutiveFailures++
+                expireIfStale(nowMs)
+                cachedResult
+            } else {
+                consecutiveFailures = 0
+                lastValidElapsedMs = nowMs
+                PowerMonitorAggregator.aggregate(rawReadings, prevRailEnergy, nowMs).also {
+                    cachedResult = it
+                }
+            }
+        }
+    }
+}
+
+data class SelfHealthReading(
+    val processCpuMs: Long,
+    val uidCpuMs: Long?,
+    val uidWakelockMs: Long?
+)
 
 /**
  * Zero-privilege public Android 15/16/17 collectors.
- * Includes Android 15+ SystemHealthManager PowerMonitor (Pixel ODPM hardware rails!),
- * Android 16+ CPU/GPU headroom, PowerManager thermal headroom, and self UID HealthStats.
+ * Respects hardware refresh cadences (ODPM rails, thermal/CPU/GPU headroom),
+ * applies callback deadlines, caches negative discovery and slow syscalls,
+ * backs off rail read failures, and preserves signed net battery current.
  */
 class PublicTelemetryCollectors(private val context: Context) {
 
@@ -48,13 +321,52 @@ class PublicTelemetryCollectors(private val context: Context) {
     private val connectivityManager = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
     private val systemHealthManager = context.getSystemService(Context.SYSTEM_HEALTH_SERVICE) as? SystemHealthManager
 
-    // Previous readings for delta-based rate calculations
+    // Network delta state guarded by @Synchronized
     private var prevRxBytes: Long = -1L
     private var prevTxBytes: Long = -1L
     private var prevNetTimeMs: Long = 0L
+    private var lastRxPerSec: Long = 0L
+    private var lastTxPerSec: Long = 0L
+    private var cachedLocalIp: String? = null
+    private var cachedLocalIpTimeMs: Long = 0L
+    private var cachedActiveNetwork: Network? = null
 
-    private var cachedMonitors: List<PowerMonitor>? = null
-    private val prevRailEnergy = mutableMapOf<String, Pair<Long, Long>>() // name -> (energyUws, timestampMs)
+    // ODPM PowerMonitor coordinator (15s cadence, 30s/60s failure backoff, 120s expiry)
+    private val railCoordinator = RailPollCoordinator<PowerMonitor>(
+        normalIntervalMs = POWER_MONITOR_CACHE_MS,
+        emptyDiscoveryCacheMs = EMPTY_MONITORS_CACHE_MS,
+        maxStaleMs = PowerMonitorAggregator.STALE_RAIL_MS
+    )
+
+    // Thermal headroom cache (rate-limited by Android)
+    @Volatile
+    private var cachedThermalHeadroom: Float? = null
+    @Volatile
+    private var lastThermalHeadroomMs: Long = 0L
+
+    // Android 16+ CPU/GPU headroom cache honoring minIntervalMillis
+    @Volatile
+    private var cachedCpuHeadroom: Double? = null
+    @Volatile
+    private var lastCpuHeadroomMs: Long = 0L
+    @Volatile
+    private var cachedGpuHeadroom: Double? = null
+    @Volatile
+    private var lastGpuHeadroomMs: Long = 0L
+
+    // Storage cache (StatFs changes slowly)
+    @Volatile
+    private var cachedStorage: StorageSnapshot? = null
+    @Volatile
+    private var lastStorageMs: Long = 0L
+
+    // Throttled self UID HealthStats snapshot (avoids Binder external stats refresh every 2.5s)
+    @Volatile
+    private var lastUidHealthMs: Long = 0L
+    @Volatile
+    private var cachedUidCpuMs: Long? = null
+    @Volatile
+    private var cachedUidWakelockMs: Long? = null
 
     fun readBattery(): BatterySnapshot {
         val intent = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
@@ -94,181 +406,155 @@ class PublicTelemetryCollectors(private val context: Context) {
         }
 
         val cycleCount = intent?.getIntExtra("android.os.extra.CYCLE_COUNT", -1)?.takeIf { it >= 0 }
-
         val rawCurrentUa = batteryManager.getLongProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW)
-        // Normalize sign: positive = discharging, negative = charging
-        val currentUa = if (rawCurrentUa == Long.MIN_VALUE) {
-            0L
-        } else {
-            val magnitude = abs(rawCurrentUa)
-            if (isCharging) -magnitude else magnitude
-        }
+        val flow = BatteryFlowCalculator.compute(rawCurrentUa, voltageMv)
 
         val chargeCounterUah = batteryManager
             .getLongProperty(BatteryManager.BATTERY_PROPERTY_CHARGE_COUNTER)
             .takeIf { it != Long.MIN_VALUE && it >= 0 } ?: 0L
 
-        val powerMw = (voltageMv / 1000.0) * (currentUa / 1000.0)
         val isScreenOn = powerManager.isInteractive
 
         return BatterySnapshot(
             levelPct = levelPct,
             voltageMv = voltageMv,
-            currentUa = currentUa,
-            powerMw = powerMw,
+            currentUa = flow.currentUa,
+            powerMw = flow.powerMw,
             tempC = tempC,
             chargeCounterUah = chargeCounterUah,
             isCharging = isCharging,
             chargeSource = chargeSource,
             healthLabel = healthLabel,
             cycleCount = cycleCount,
-            isScreenOn = isScreenOn
+            isScreenOn = isScreenOn,
+            currentAvailable = flow.currentAvailable
         )
     }
 
     /**
      * Reads Pixel's hardware ODPM power rails and EnergyConsumers via Android 15+
-     * public SystemHealthManager PowerMonitor API — works even without Shizuku!
+     * public SystemHealthManager PowerMonitor API — throttled to 15s, callback-deadline guarded,
+     * with homogeneous source separation and explicit first-sample warm-up state.
      */
-    suspend fun readPowerMonitors(): Pair<List<PowerRailReading>, List<SubsystemPowerSlice>> {
-        val shm = systemHealthManager ?: return emptyList<PowerRailReading>() to emptyList()
-        val monitors = cachedMonitors ?: fetchSupportedPowerMonitors(shm).also {
-            if (it.isNotEmpty()) cachedMonitors = it
-        }
-        if (monitors.isEmpty()) return emptyList<PowerRailReading>() to emptyList()
-
-        val readings = fetchPowerMonitorReadings(shm, monitors) ?: return emptyList<PowerRailReading>() to emptyList()
+    internal suspend fun readPowerMonitors(forceRefresh: Boolean = false): PowerMonitorAggregator.AggregateResult {
+        val shm = systemHealthManager ?: return PowerMonitorAggregator.EMPTY
         val nowMs = SystemClock.elapsedRealtime()
-
-        val result = mutableListOf<PowerRailReading>()
-        for (monitor in monitors) {
-            val energyUws = readings.getConsumedEnergy(monitor)
-            val tsMs = readings.getTimestampMillis(monitor).takeIf { it > 0 } ?: nowMs
-            if (energyUws == PowerMonitorReadings.ENERGY_UNAVAILABLE.toLong() || energyUws < 0L) continue
-
-            val rawName = monitor.name
-            val meta = PixelHardwareCatalog.resolveRail(rawName)
-            val prev = prevRailEnergy[rawName]
-            val powerMw = if (prev != null && tsMs > prev.second) {
-                val deltaUws = (energyUws - prev.first).coerceAtLeast(0L)
-                val deltaSec = (tsMs - prev.second) / 1000.0
-                if (deltaSec >= 0.5) (deltaUws / 1000.0) / deltaSec else 0.0
-            } else {
-                0.0
+        return railCoordinator.poll(
+            nowMs = nowMs,
+            forceRefresh = forceRefresh,
+            discover = { fetchSupportedPowerMonitors(shm) },
+            readReadings = { monitors ->
+                val readings = fetchPowerMonitorReadings(shm, monitors)
+                readings?.let { r ->
+                    monitors.mapNotNull { monitor ->
+                        val energyUws = r.getConsumedEnergy(monitor)
+                        if (energyUws == PowerMonitorReadings.ENERGY_UNAVAILABLE.toLong() || energyUws < 0L) {
+                            return@mapNotNull null
+                        }
+                        val tsMs = r.getTimestampMillis(monitor).takeIf { it > 0L } ?: nowMs
+                        PowerMonitorAggregator.RawMonitorReading(
+                            rawName = monitor.name,
+                            isConsumer = monitor.type == PowerMonitor.POWER_MONITOR_TYPE_CONSUMER,
+                            energyUws = energyUws,
+                            timestampMs = tsMs
+                        )
+                    }
+                }
             }
-            prevRailEnergy[rawName] = energyUws to tsMs
-
-            result += PowerRailReading(
-                rawName = rawName,
-                displayName = meta.displayName,
-                subsystemGroup = meta.subsystemGroup,
-                energyUws = energyUws,
-                powerMw = powerMw,
-                isEstimatedConsumer = monitor.type == PowerMonitor.POWER_MONITOR_TYPE_CONSUMER
-            )
-        }
-
-        val sortedRails = result.sortedWith(
-            compareByDescending<PowerRailReading> { it.powerMw }
-                .thenByDescending { it.energyUws }
         )
-
-        // Prefer hardware measurement rails (not total bus) for subsystem grouping; fall back to consumers
-        val measurementRails = sortedRails.filter {
-            !it.isEstimatedConsumer && it.subsystemGroup != "Total Bus"
-        }
-        val groupingSource = if (measurementRails.any { it.powerMw > 0.0 }) {
-            measurementRails
-        } else {
-            sortedRails.filter { it.subsystemGroup != "Total Bus" }
-        }
-
-        val byGroup = groupingSource.groupBy { it.subsystemGroup }
-        val totalPower = byGroup.values.sumOf { list -> list.sumOf { it.powerMw } }
-        val totalEnergy = byGroup.values.sumOf { list -> list.sumOf { it.energyUws.toDouble() } }
-
-        val slices = byGroup.map { (group, list) ->
-            val groupMw = list.sumOf { it.powerMw }
-            val share = when {
-                totalPower > 0.1 -> (groupMw / totalPower * 100.0)
-                totalEnergy > 0.0 -> (list.sumOf { it.energyUws.toDouble() } / totalEnergy * 100.0)
-                else -> 0.0
-            }
-            SubsystemPowerSlice(
-                groupName = group,
-                powerMw = groupMw,
-                sharePct = share.coerceIn(0.0, 100.0),
-                railCount = list.size
-            )
-        }.sortedByDescending { if (totalPower > 0.1) it.powerMw else it.sharePct }
-
-        return sortedRails to slices
     }
 
     private suspend fun fetchSupportedPowerMonitors(shm: SystemHealthManager): List<PowerMonitor> =
-        suspendCancellableCoroutine { cont ->
-            try {
-                shm.getSupportedPowerMonitors(Runnable::run) { list ->
-                    if (cont.isActive) cont.resume(list ?: emptyList())
+        withTimeoutOrNull(POWER_CALLBACK_TIMEOUT_MS) {
+            suspendCancellableCoroutine { cont ->
+                try {
+                    shm.getSupportedPowerMonitors(Runnable::run) { list ->
+                        if (cont.isActive) cont.resume(list ?: emptyList())
+                    }
+                } catch (_: Throwable) {
+                    if (cont.isActive) cont.resume(emptyList())
                 }
-            } catch (_: Throwable) {
-                if (cont.isActive) cont.resume(emptyList())
             }
-        }
+        } ?: emptyList()
 
     private suspend fun fetchPowerMonitorReadings(
         shm: SystemHealthManager,
         monitors: List<PowerMonitor>
-    ): PowerMonitorReadings? = suspendCancellableCoroutine { cont ->
-        try {
-            shm.getPowerMonitorReadings(
-                monitors,
-                Runnable::run,
-                object : android.os.OutcomeReceiver<PowerMonitorReadings, RuntimeException> {
-                    override fun onResult(result: PowerMonitorReadings) {
-                        if (cont.isActive) cont.resume(result)
-                    }
+    ): PowerMonitorReadings? = withTimeoutOrNull(POWER_CALLBACK_TIMEOUT_MS) {
+        suspendCancellableCoroutine { cont ->
+            try {
+                shm.getPowerMonitorReadings(
+                    monitors,
+                    Runnable::run,
+                    object : android.os.OutcomeReceiver<PowerMonitorReadings, RuntimeException> {
+                        override fun onResult(result: PowerMonitorReadings) {
+                            if (cont.isActive) cont.resume(result)
+                        }
 
-                    override fun onError(error: RuntimeException) {
-                        if (cont.isActive) cont.resume(null)
+                        override fun onError(error: RuntimeException) {
+                            if (cont.isActive) cont.resume(null)
+                        }
                     }
-                }
-            )
-        } catch (_: Throwable) {
-            if (cont.isActive) cont.resume(null)
+                )
+            } catch (_: Throwable) {
+                if (cont.isActive) cont.resume(null)
+            }
         }
     }
 
     fun readThermalHeadroom(): Pair<Int, Float?> {
         val status = powerManager.currentThermalStatus
-        val headroom = try {
-            powerManager.getThermalHeadroom(10).takeIf { !it.isNaN() && it >= 0f }
-        } catch (_: Throwable) {
-            null
+        val nowMs = SystemClock.elapsedRealtime()
+        if (lastThermalHeadroomMs == 0L || (nowMs - lastThermalHeadroomMs) >= THERMAL_HEADROOM_CACHE_MS) {
+            lastThermalHeadroomMs = nowMs
+            val fresh = try {
+                powerManager.getThermalHeadroom(10).takeIf { !it.isNaN() && it >= 0f }
+            } catch (_: Throwable) {
+                null
+            }
+            if (fresh != null) {
+                cachedThermalHeadroom = fresh
+            }
         }
-        return status to headroom
+        return status to cachedThermalHeadroom
     }
 
     /**
-     * Uses Android 16+ (API 36+) public SystemHealthManager CPU & GPU headroom APIs when available.
-     * Returns percentage utilized estimate (0..100) derived from headroom, or null if unsupported.
+     * Uses Android 16+ (API 36+) public SystemHealthManager CPU & GPU headroom APIs,
+     * honoring each API's minIntervalMillis and retaining cached valid readings on NaN.
      */
     fun readHeadroomUtilization(): Pair<Double?, Double?> {
         if (Build.VERSION.SDK_INT < 36) return null to null
         val shm = systemHealthManager ?: return null to null
-        val cpuHeadroom = try {
-            val h = shm.getCpuHeadroom(null)
-            if (!h.isNaN() && h >= 0f) (h.toDouble().coerceIn(0.0, 100.0)) else null
-        } catch (_: Throwable) {
-            null
+        val nowMs = SystemClock.elapsedRealtime()
+
+        val cpuMinInterval = runCatching { maxOf(5_000L, shm.cpuHeadroomMinIntervalMillis) }
+            .getOrDefault(10_000L)
+        if (lastCpuHeadroomMs == 0L || (nowMs - lastCpuHeadroomMs) >= cpuMinInterval) {
+            lastCpuHeadroomMs = nowMs
+            val freshCpu = try {
+                val h = shm.getCpuHeadroom(null)
+                if (!h.isNaN() && h >= 0f) h.toDouble().coerceIn(0.0, 100.0) else null
+            } catch (_: Throwable) {
+                null
+            }
+            if (freshCpu != null) cachedCpuHeadroom = freshCpu
         }
-        val gpuHeadroom = try {
-            val h = shm.getGpuHeadroom(null)
-            if (!h.isNaN() && h >= 0f) (h.toDouble().coerceIn(0.0, 100.0)) else null
-        } catch (_: Throwable) {
-            null
+
+        val gpuMinInterval = runCatching { maxOf(5_000L, shm.gpuHeadroomMinIntervalMillis) }
+            .getOrDefault(10_000L)
+        if (lastGpuHeadroomMs == 0L || (nowMs - lastGpuHeadroomMs) >= gpuMinInterval) {
+            lastGpuHeadroomMs = nowMs
+            val freshGpu = try {
+                val h = shm.getGpuHeadroom(null)
+                if (!h.isNaN() && h >= 0f) h.toDouble().coerceIn(0.0, 100.0) else null
+            } catch (_: Throwable) {
+                null
+            }
+            if (freshGpu != null) cachedGpuHeadroom = freshGpu
         }
-        return cpuHeadroom to gpuHeadroom
+
+        return cachedCpuHeadroom to cachedGpuHeadroom
     }
 
     fun readMemory(): MemorySnapshot {
@@ -298,6 +584,11 @@ class PublicTelemetryCollectors(private val context: Context) {
     }
 
     fun readStorage(): StorageSnapshot {
+        val nowMs = SystemClock.elapsedRealtime()
+        val existing = cachedStorage
+        if (existing != null && (nowMs - lastStorageMs) < STORAGE_CACHE_MS) {
+            return existing
+        }
         val stat = StatFs(Environment.getDataDirectory().path)
         val totalBytes = stat.blockCountLong * stat.blockSizeLong
         val freeBytes = stat.availableBlocksLong * stat.blockSizeLong
@@ -312,26 +603,34 @@ class PublicTelemetryCollectors(private val context: Context) {
             usedGb = usedGb,
             freeGb = freeGb,
             usedPct = usedPct.coerceIn(0.0, 100.0)
-        )
+        ).also {
+            cachedStorage = it
+            lastStorageMs = nowMs
+        }
     }
 
+    @Synchronized
     fun readNetwork(): NetworkSnapshot {
         val nowMs = SystemClock.elapsedRealtime()
         val totalRx = TrafficStats.getTotalRxBytes().coerceAtLeast(0L)
         val totalTx = TrafficStats.getTotalTxBytes().coerceAtLeast(0L)
 
-        var rxPerSec = 0L
-        var txPerSec = 0L
-        if (prevRxBytes >= 0L && nowMs > prevNetTimeMs) {
+        if (prevRxBytes < 0L) {
+            prevRxBytes = totalRx
+            prevTxBytes = totalTx
+            prevNetTimeMs = nowMs
+            lastRxPerSec = 0L
+            lastTxPerSec = 0L
+        } else if (nowMs > prevNetTimeMs) {
             val dtSec = (nowMs - prevNetTimeMs) / 1000.0
             if (dtSec >= 0.25) {
-                rxPerSec = (((totalRx - prevRxBytes).coerceAtLeast(0L)) / dtSec).toLong()
-                txPerSec = (((totalTx - prevTxBytes).coerceAtLeast(0L)) / dtSec).toLong()
+                lastRxPerSec = (((totalRx - prevRxBytes).coerceAtLeast(0L)) / dtSec).toLong()
+                lastTxPerSec = (((totalTx - prevTxBytes).coerceAtLeast(0L)) / dtSec).toLong()
+                prevRxBytes = totalRx
+                prevTxBytes = totalTx
+                prevNetTimeMs = nowMs
             }
         }
-        prevRxBytes = totalRx
-        prevTxBytes = totalTx
-        prevNetTimeMs = nowMs
 
         val activeNet = connectivityManager.activeNetwork
         val caps = activeNet?.let { connectivityManager.getNetworkCapabilities(it) }
@@ -347,54 +646,79 @@ class PublicTelemetryCollectors(private val context: Context) {
         val linkSpeedMbps = wifiInfo?.linkSpeed?.takeIf { it > 0 }
         val signalDbm = wifiInfo?.rssi?.takeIf { it in -127..-1 }
 
-        val localIp = try {
-            NetworkInterface.getNetworkInterfaces()?.toList()
-                ?.asSequence()
-                ?.filter { it.isUp && !it.isLoopback }
-                ?.flatMap { it.inetAddresses.toList().asSequence() }
-                ?.filterIsInstance<Inet4Address>()
-                ?.mapNotNull { it.hostAddress }
-                ?.firstOrNull()
-        } catch (_: Throwable) {
-            null
+        if (activeNet != cachedActiveNetwork || (nowMs - cachedLocalIpTimeMs) >= LOCAL_IP_CACHE_MS) {
+            cachedActiveNetwork = activeNet
+            cachedLocalIpTimeMs = nowMs
+            cachedLocalIp = try {
+                NetworkInterface.getNetworkInterfaces()?.toList()
+                    ?.asSequence()
+                    ?.filter { it.isUp && !it.isLoopback }
+                    ?.flatMap { it.inetAddresses.toList().asSequence() }
+                    ?.filterIsInstance<Inet4Address>()
+                    ?.mapNotNull { it.hostAddress }
+                    ?.firstOrNull()
+            } catch (_: Throwable) {
+                null
+            }
         }
 
         return NetworkSnapshot(
             transport = transport,
-            rxBytesPerSec = rxPerSec,
-            txBytesPerSec = txPerSec,
+            rxBytesPerSec = lastRxPerSec,
+            txBytesPerSec = lastTxPerSec,
             totalRxMbSinceBoot = totalRx / (1024.0 * 1024.0),
             totalTxMbSinceBoot = totalTx / (1024.0 * 1024.0),
             linkSpeedMbps = linkSpeedMbps,
             signalDbm = signalDbm,
-            localIp = localIp
+            localIp = cachedLocalIp
         )
     }
 
     /**
-     * Reads Pixel Stats' own process CPU and wakelock time using Android's public
-     * SystemHealthManager.takeMyUidSnapshot() — works even without Shizuku!
+     * Reads Pixel Stats' own process CPU (always cheap) and throttled nullable UID HealthStats
+     * snapshot (every 30s) without mixing process time into missing or cached UID counters.
      */
-    fun readSelfHealthStats(): Pair<Long, Long> {
-        val elapsedCpuMs = Process.getElapsedCpuTime()
+    fun readSelfHealthStats(forceRefresh: Boolean = false): SelfHealthReading {
+        val processCpuMs = Process.getElapsedCpuTime()
+        val nowMs = SystemClock.elapsedRealtime()
+        if (!forceRefresh && lastUidHealthMs > 0L && (nowMs - lastUidHealthMs) < UID_HEALTH_CACHE_MS) {
+            return SelfHealthReading(processCpuMs, cachedUidCpuMs, cachedUidWakelockMs)
+        }
+        lastUidHealthMs = nowMs
         return try {
             val stats: HealthStats = systemHealthManager?.takeMyUidSnapshot()
-                ?: return elapsedCpuMs to 0L
-            val userCpu = if (stats.hasMeasurement(UidHealthStats.MEASUREMENT_USER_CPU_TIME_MS)) {
-                stats.getMeasurement(UidHealthStats.MEASUREMENT_USER_CPU_TIME_MS)
-            } else 0L
-            val sysCpu = if (stats.hasMeasurement(UidHealthStats.MEASUREMENT_SYSTEM_CPU_TIME_MS)) {
-                stats.getMeasurement(UidHealthStats.MEASUREMENT_SYSTEM_CPU_TIME_MS)
-            } else 0L
-            var wakelockMs = 0L
-            if (stats.hasTimers(UidHealthStats.TIMERS_WAKELOCKS_PARTIAL)) {
-                stats.getTimers(UidHealthStats.TIMERS_WAKELOCKS_PARTIAL).values.forEach { timer ->
-                    wakelockMs += timer.time
-                }
+                ?: return SelfHealthReading(processCpuMs, cachedUidCpuMs, cachedUidWakelockMs)
+            val hasUser = stats.hasMeasurement(UidHealthStats.MEASUREMENT_USER_CPU_TIME_MS)
+            val hasSys = stats.hasMeasurement(UidHealthStats.MEASUREMENT_SYSTEM_CPU_TIME_MS)
+            val uidCpu = if (hasUser || hasSys) {
+                (if (hasUser) stats.getMeasurement(UidHealthStats.MEASUREMENT_USER_CPU_TIME_MS) else 0L) +
+                    (if (hasSys) stats.getMeasurement(UidHealthStats.MEASUREMENT_SYSTEM_CPU_TIME_MS) else 0L)
+            } else {
+                null
             }
-            maxOf(elapsedCpuMs, userCpu + sysCpu) to wakelockMs
+            var wakelockMs: Long? = null
+            if (stats.hasTimers(UidHealthStats.TIMERS_WAKELOCKS_PARTIAL)) {
+                var sum = 0L
+                stats.getTimers(UidHealthStats.TIMERS_WAKELOCKS_PARTIAL).values.forEach { timer ->
+                    sum += timer.time
+                }
+                wakelockMs = sum
+            }
+            cachedUidCpuMs = uidCpu
+            cachedUidWakelockMs = wakelockMs
+            SelfHealthReading(processCpuMs, cachedUidCpuMs, cachedUidWakelockMs)
         } catch (_: Throwable) {
-            elapsedCpuMs to 0L
+            SelfHealthReading(processCpuMs, cachedUidCpuMs, cachedUidWakelockMs)
         }
+    }
+
+    companion object {
+        private const val POWER_MONITOR_CACHE_MS = 15_000L
+        private const val EMPTY_MONITORS_CACHE_MS = 60_000L
+        private const val POWER_CALLBACK_TIMEOUT_MS = 1_500L
+        private const val THERMAL_HEADROOM_CACHE_MS = 10_000L
+        private const val STORAGE_CACHE_MS = 60_000L
+        private const val LOCAL_IP_CACHE_MS = 30_000L
+        private const val UID_HEALTH_CACHE_MS = 30_000L
     }
 }

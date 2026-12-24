@@ -2,8 +2,16 @@ package com.pixelstats.app.widget
 
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
 import android.graphics.Color
+import android.net.Uri
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.glance.GlanceId
@@ -34,9 +42,9 @@ import androidx.glance.layout.width
 import androidx.glance.text.FontWeight
 import androidx.glance.text.Text
 import androidx.glance.text.TextStyle
+import androidx.glance.unit.ColorProvider
 import com.pixelstats.app.MainActivity
 import com.pixelstats.app.PixelStatsApp
-import com.pixelstats.app.domain.LiveTelemetrySnapshot
 import com.pixelstats.app.domain.WidgetChartType
 import com.pixelstats.app.domain.WidgetConfig
 import com.pixelstats.app.domain.WidgetSurfaceStyle
@@ -49,54 +57,103 @@ abstract class BasePixelStatsWidget(private val defaultSizeClass: String) : Glan
     override suspend fun provideGlance(context: Context, id: GlanceId) {
         val app = context.applicationContext as PixelStatsApp
         val appWidgetId = GlanceAppWidgetManager(context).getAppWidgetId(id)
-        val config = app.preferences.getWidgetConfig(appWidgetId, defaultSizeClass)
-
-        val snapshot = app.repository.collectSample(
-            forceDeepShizuku = false,
-            persistToDb = false,
+        val initialConfig = app.preferences.getWidgetConfig(appWidgetId, defaultSizeClass)
+        val initialSnapshot = app.repository.collectSampleIfStale(
+            maxAgeMs = 20_000L,
             isBackground = true
         )
-        val agg = app.repository.getAggregatedStats(config.timeWindow, maxPoints = 20)
-        val bound = WidgetDataBinder.bind(config, snapshot, agg)
+        val initialAgg = app.repository.getAggregatedStats(initialConfig.timeWindow, maxPoints = 20)
+        val configFlow = app.preferences.observeWidgetConfig(appWidgetId, defaultSizeClass)
 
         val isDark = (context.resources.configuration.uiMode and
             android.content.res.Configuration.UI_MODE_NIGHT_MASK) ==
             android.content.res.Configuration.UI_MODE_NIGHT_YES
-
-        // Resolve crisp Material You accent & track colors for the Bitmap charts
         val accentColor = resolveDynamicAccent(context, isDark)
         val trackColor = if (isDark) Color.argb(65, 255, 255, 255) else Color.argb(40, 0, 0, 0)
 
-        val openAppIntent = Intent(context, MainActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
-            putExtra(MainActivity.EXTRA_TARGET_TAB, config.primaryModule.targetTab)
-        }
-
         provideContent {
+            // Use runtime collectAsState (not collectAsStateWithLifecycle) since Glance has no LifecycleOwner
+            val config by configFlow.collectAsState(initial = initialConfig)
+            val snapshot by app.repository.liveSnapshot.collectAsState(initial = initialSnapshot)
+            var agg by remember { mutableStateOf(initialAgg) }
+
+            LaunchedEffect(config.timeWindow, snapshot.timestampMs) {
+                agg = runCatching {
+                    app.repository.getAggregatedStats(config.timeWindow, maxPoints = 20)
+                }.getOrDefault(agg)
+            }
+
+            val bound = remember(config, snapshot, agg) {
+                WidgetDataBinder.bind(config, snapshot, agg)
+            }
+
+            val mainChartBitmap: Bitmap? = remember(
+                defaultSizeClass,
+                config.chartType,
+                bound.series,
+                bound.gaugeProgress,
+                snapshot.subsystemSlices,
+                accentColor,
+                trackColor
+            ) {
+                when (defaultSizeClass) {
+                    "medium" -> when (config.chartType) {
+                        WidgetChartType.BAR -> WidgetChartRenderer.renderBars(bound.series, 300, 80, accentColor, trackColor)
+                        WidgetChartType.RAIL_STACK -> WidgetChartRenderer.renderStackedRails(snapshot.subsystemSlices, 300, 28, trackColor)
+                        WidgetChartType.STAT_GRID -> null
+                        else -> WidgetChartRenderer.renderSparkline(bound.series, 300, 80, accentColor, trackColor)
+                    }
+                    "large" -> when (config.chartType) {
+                        WidgetChartType.BAR -> WidgetChartRenderer.renderBars(bound.series, 420, 120, accentColor, trackColor)
+                        WidgetChartType.STAT_GRID, WidgetChartType.RAIL_STACK -> null
+                        else -> WidgetChartRenderer.renderSparkline(bound.series, 420, 120, accentColor, trackColor)
+                    }
+                    else -> when (config.chartType) {
+                        WidgetChartType.GAUGE -> WidgetChartRenderer.renderGauge(bound.gaugeProgress, 180, accentColor, trackColor)
+                        WidgetChartType.BAR -> WidgetChartRenderer.renderBars(bound.series, 260, 88, accentColor, trackColor)
+                        WidgetChartType.RAIL_STACK -> WidgetChartRenderer.renderStackedRails(snapshot.subsystemSlices, 260, 32, trackColor)
+                        WidgetChartType.STAT_GRID -> null
+                        WidgetChartType.SPARKLINE -> WidgetChartRenderer.renderSparkline(bound.series, 260, 88, accentColor, trackColor)
+                    }
+                }
+            }
+
+            val railsBitmap: Bitmap? = remember(defaultSizeClass, snapshot.subsystemSlices, trackColor) {
+                if (defaultSizeClass == "large" && snapshot.subsystemSlices.isNotEmpty()) {
+                    WidgetChartRenderer.renderStackedRails(snapshot.subsystemSlices, 420, 26, trackColor)
+                } else {
+                    null
+                }
+            }
+
+            // Distinct data URI per widget/tab prevents PendingIntent filterEquals collisions
+            val openAppIntent = remember(appWidgetId, config.primaryModule.targetTab) {
+                Intent(context, MainActivity::class.java).apply {
+                    flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                    data = Uri.parse("pixelstats://widget/$appWidgetId/tab/${config.primaryModule.targetTab}")
+                    putExtra(MainActivity.EXTRA_TARGET_TAB, config.primaryModule.targetTab)
+                }
+            }
+
             GlanceTheme {
                 when (defaultSizeClass) {
                     "medium" -> MediumWidgetContent(
                         config = config,
                         bound = bound,
-                        snapshot = snapshot,
-                        accentColor = accentColor,
-                        trackColor = trackColor,
+                        mainChartBitmap = mainChartBitmap,
                         openIntent = openAppIntent
                     )
                     "large" -> LargeWidgetContent(
                         config = config,
                         bound = bound,
-                        snapshot = snapshot,
-                        accentColor = accentColor,
-                        trackColor = trackColor,
+                        mainChartBitmap = mainChartBitmap,
+                        railsBitmap = railsBitmap,
                         openIntent = openAppIntent
                     )
                     else -> CompactWidgetContent(
                         config = config,
                         bound = bound,
-                        snapshot = snapshot,
-                        accentColor = accentColor,
-                        trackColor = trackColor,
+                        mainChartBitmap = mainChartBitmap,
                         openIntent = openAppIntent
                     )
                 }
@@ -146,8 +203,21 @@ private fun cleanupDeletedConfigs(context: Context, appWidgetIds: IntArray) {
     val app = context.applicationContext as? PixelStatsApp ?: return
     CoroutineScope(Dispatchers.IO).launch {
         appWidgetIds.forEach { app.preferences.removeWidgetConfig(it) }
+        app.repository.invalidateWidgetCaches()
+        app.repository.getAllActiveWidgetIds(forceRefresh = true)
     }
 }
+
+@Composable
+private fun resolveWidgetTextColors(style: WidgetSurfaceStyle): Pair<ColorProvider, ColorProvider> =
+    when (style) {
+        WidgetSurfaceStyle.HIGH_CONTRAST ->
+            GlanceTheme.colors.onPrimaryContainer to GlanceTheme.colors.onPrimaryContainer
+        WidgetSurfaceStyle.TINTED ->
+            GlanceTheme.colors.onSecondaryContainer to GlanceTheme.colors.onSecondaryContainer
+        WidgetSurfaceStyle.DYNAMIC ->
+            GlanceTheme.colors.onSurface to GlanceTheme.colors.onSurfaceVariant
+    }
 
 @Composable
 private fun widgetSurfaceModifier(style: WidgetSurfaceStyle, openIntent: Intent): GlanceModifier {
@@ -168,27 +238,15 @@ private fun widgetSurfaceModifier(style: WidgetSurfaceStyle, openIntent: Intent)
 private fun CompactWidgetContent(
     config: WidgetConfig,
     bound: BoundWidgetModel,
-    snapshot: LiveTelemetrySnapshot,
-    accentColor: Int,
-    trackColor: Int,
+    mainChartBitmap: Bitmap?,
     openIntent: Intent
 ) {
-    val primaryText = when (config.surfaceStyle) {
-        WidgetSurfaceStyle.HIGH_CONTRAST -> GlanceTheme.colors.onPrimaryContainer
-        WidgetSurfaceStyle.TINTED -> GlanceTheme.colors.onSecondaryContainer
-        WidgetSurfaceStyle.DYNAMIC -> GlanceTheme.colors.onSurface
-    }
-    val secondaryText = when (config.surfaceStyle) {
-        WidgetSurfaceStyle.HIGH_CONTRAST -> GlanceTheme.colors.onPrimaryContainer
-        WidgetSurfaceStyle.TINTED -> GlanceTheme.colors.onSecondaryContainer
-        WidgetSurfaceStyle.DYNAMIC -> GlanceTheme.colors.onSurfaceVariant
-    }
+    val (primaryText, secondaryText) = resolveWidgetTextColors(config.surfaceStyle)
 
     Column(
         modifier = widgetSurfaceModifier(config.surfaceStyle, openIntent),
         verticalAlignment = Alignment.Vertical.Top
     ) {
-        // Header row: module + window pill
         Row(
             modifier = GlanceModifier.fillMaxWidth(),
             verticalAlignment = Alignment.Vertical.CenterVertically
@@ -204,9 +262,13 @@ private fun CompactWidgetContent(
                 modifier = GlanceModifier.defaultWeight()
             )
             Text(
-                text = config.timeWindow.shortLabel,
+                text = bound.windowLabel,
                 style = TextStyle(
-                    color = GlanceTheme.colors.primary,
+                    color = if (config.surfaceStyle == WidgetSurfaceStyle.DYNAMIC) {
+                        GlanceTheme.colors.primary
+                    } else {
+                        primaryText
+                    },
                     fontSize = 10.sp,
                     fontWeight = FontWeight.Bold
                 ),
@@ -216,20 +278,13 @@ private fun CompactWidgetContent(
 
         Spacer(GlanceModifier.height(4.dp))
 
-        // Main visual: Gauge OR Headline + Chart
-        if (config.chartType == WidgetChartType.GAUGE) {
-            val gaugeBmp = WidgetChartRenderer.renderGauge(
-                progress = bound.gaugeProgress,
-                sizePx = 180,
-                arcColor = accentColor,
-                trackColor = trackColor
-            )
+        if (config.chartType == WidgetChartType.GAUGE && mainChartBitmap != null) {
             Box(
                 modifier = GlanceModifier.fillMaxWidth().defaultWeight(),
                 contentAlignment = Alignment.Center
             ) {
                 Image(
-                    provider = ImageProvider(gaugeBmp),
+                    provider = ImageProvider(mainChartBitmap),
                     contentDescription = bound.title,
                     modifier = GlanceModifier.size(84.dp)
                 )
@@ -259,19 +314,17 @@ private fun CompactWidgetContent(
                 contentAlignment = Alignment.Center
             ) {
                 when (config.chartType) {
-                    WidgetChartType.BAR -> {
-                        val bmp = WidgetChartRenderer.renderBars(bound.series, 260, 88, accentColor, trackColor)
+                    WidgetChartType.BAR -> if (mainChartBitmap != null) {
                         Image(
-                            provider = ImageProvider(bmp),
+                            provider = ImageProvider(mainChartBitmap),
                             contentDescription = "Bar chart",
                             contentScale = ContentScale.FillBounds,
                             modifier = GlanceModifier.fillMaxWidth().height(42.dp)
                         )
                     }
-                    WidgetChartType.RAIL_STACK -> {
-                        val bmp = WidgetChartRenderer.renderStackedRails(snapshot.subsystemSlices, 260, 32, trackColor)
+                    WidgetChartType.RAIL_STACK -> if (mainChartBitmap != null) {
                         Image(
-                            provider = ImageProvider(bmp),
+                            provider = ImageProvider(mainChartBitmap),
                             contentDescription = "ODPM rails",
                             contentScale = ContentScale.FillBounds,
                             modifier = GlanceModifier.fillMaxWidth().height(16.dp)
@@ -299,10 +352,9 @@ private fun CompactWidgetContent(
                             }
                         }
                     }
-                    else -> {
-                        val bmp = WidgetChartRenderer.renderSparkline(bound.series, 260, 88, accentColor, trackColor)
+                    else -> if (mainChartBitmap != null) {
                         Image(
-                            provider = ImageProvider(bmp),
+                            provider = ImageProvider(mainChartBitmap),
                             contentDescription = "Sparkline",
                             contentScale = ContentScale.FillBounds,
                             modifier = GlanceModifier.fillMaxWidth().height(42.dp)
@@ -325,22 +377,20 @@ private fun CompactWidgetContent(
 private fun MediumWidgetContent(
     config: WidgetConfig,
     bound: BoundWidgetModel,
-    snapshot: LiveTelemetrySnapshot,
-    accentColor: Int,
-    trackColor: Int,
+    mainChartBitmap: Bitmap?,
     openIntent: Intent
 ) {
-    val primaryText = GlanceTheme.colors.onSurface
-    val secondaryText = GlanceTheme.colors.onSurfaceVariant
+    val (primaryText, secondaryText) = resolveWidgetTextColors(config.surfaceStyle)
+    val chipPrimaryText = GlanceTheme.colors.onSurface
+    val chipSecondaryText = GlanceTheme.colors.onSurfaceVariant
 
     Row(
         modifier = widgetSurfaceModifier(config.surfaceStyle, openIntent),
         verticalAlignment = Alignment.Vertical.CenterVertically
     ) {
-        // Left side: Primary Metric + Chart
         Column(modifier = GlanceModifier.defaultWeight()) {
             Text(
-                text = "${bound.title} • ${config.timeWindow.shortLabel}",
+                text = "${bound.title} • ${bound.windowLabel}",
                 style = TextStyle(color = secondaryText, fontSize = 11.sp, fontWeight = FontWeight.Medium),
                 maxLines = 1
             )
@@ -350,19 +400,16 @@ private fun MediumWidgetContent(
                 maxLines = 1
             )
             Spacer(GlanceModifier.height(6.dp))
-            val chartBmp = when (config.chartType) {
-                WidgetChartType.BAR -> WidgetChartRenderer.renderBars(bound.series, 300, 80, accentColor, trackColor)
-                WidgetChartType.RAIL_STACK -> WidgetChartRenderer.renderStackedRails(snapshot.subsystemSlices, 300, 28, trackColor)
-                else -> WidgetChartRenderer.renderSparkline(bound.series, 300, 80, accentColor, trackColor)
+            if (mainChartBitmap != null) {
+                Image(
+                    provider = ImageProvider(mainChartBitmap),
+                    contentDescription = "Chart",
+                    contentScale = ContentScale.FillBounds,
+                    modifier = GlanceModifier
+                        .fillMaxWidth()
+                        .height(if (config.chartType == WidgetChartType.RAIL_STACK) 16.dp else 40.dp)
+                )
             }
-            Image(
-                provider = ImageProvider(chartBmp),
-                contentDescription = "Chart",
-                contentScale = ContentScale.FillBounds,
-                modifier = GlanceModifier
-                    .fillMaxWidth()
-                    .height(if (config.chartType == WidgetChartType.RAIL_STACK) 16.dp else 40.dp)
-            )
             Spacer(GlanceModifier.height(4.dp))
             Text(
                 text = if (config.showScreenSplit) bound.screenSplitSummary else bound.subValue,
@@ -373,7 +420,6 @@ private fun MediumWidgetContent(
 
         Spacer(GlanceModifier.width(12.dp))
 
-        // Right side: 3 customizable secondary stat chips
         Column(
             modifier = GlanceModifier.width(108.dp),
             verticalAlignment = Alignment.Vertical.CenterVertically
@@ -389,12 +435,12 @@ private fun MediumWidgetContent(
                 ) {
                     Text(
                         text = label,
-                        style = TextStyle(color = secondaryText, fontSize = 9.sp),
+                        style = TextStyle(color = chipSecondaryText, fontSize = 9.sp),
                         maxLines = 1
                     )
                     Text(
                         text = value,
-                        style = TextStyle(color = primaryText, fontSize = 12.sp, fontWeight = FontWeight.Bold),
+                        style = TextStyle(color = chipPrimaryText, fontSize = 12.sp, fontWeight = FontWeight.Bold),
                         maxLines = 1
                     )
                 }
@@ -407,13 +453,13 @@ private fun MediumWidgetContent(
 private fun LargeWidgetContent(
     config: WidgetConfig,
     bound: BoundWidgetModel,
-    snapshot: LiveTelemetrySnapshot,
-    accentColor: Int,
-    trackColor: Int,
+    mainChartBitmap: Bitmap?,
+    railsBitmap: Bitmap?,
     openIntent: Intent
 ) {
-    val primaryText = GlanceTheme.colors.onSurface
-    val secondaryText = GlanceTheme.colors.onSurfaceVariant
+    val (primaryText, secondaryText) = resolveWidgetTextColors(config.surfaceStyle)
+    val chipPrimaryText = GlanceTheme.colors.onSurface
+    val chipSecondaryText = GlanceTheme.colors.onSurfaceVariant
 
     Column(modifier = widgetSurfaceModifier(config.surfaceStyle, openIntent)) {
         Row(
@@ -435,7 +481,11 @@ private fun LargeWidgetContent(
             Text(
                 text = bound.badge,
                 style = TextStyle(
-                    color = GlanceTheme.colors.primary,
+                    color = if (config.surfaceStyle == WidgetSurfaceStyle.DYNAMIC) {
+                        GlanceTheme.colors.primary
+                    } else {
+                        primaryText
+                    },
                     fontSize = 11.sp,
                     fontWeight = FontWeight.Bold
                 ),
@@ -445,29 +495,26 @@ private fun LargeWidgetContent(
 
         Spacer(GlanceModifier.height(10.dp))
 
-        val mainBmp = when (config.chartType) {
-            WidgetChartType.BAR -> WidgetChartRenderer.renderBars(bound.series, 420, 120, accentColor, trackColor)
-            else -> WidgetChartRenderer.renderSparkline(bound.series, 420, 120, accentColor, trackColor)
+        if (mainChartBitmap != null) {
+            Image(
+                provider = ImageProvider(mainChartBitmap),
+                contentDescription = "Main trend",
+                contentScale = ContentScale.FillBounds,
+                modifier = GlanceModifier.fillMaxWidth().height(64.dp)
+            )
         }
-        Image(
-            provider = ImageProvider(mainBmp),
-            contentDescription = "Main trend",
-            contentScale = ContentScale.FillBounds,
-            modifier = GlanceModifier.fillMaxWidth().height(64.dp)
-        )
 
         Spacer(GlanceModifier.height(10.dp))
 
-        if (snapshot.subsystemSlices.isNotEmpty()) {
+        if (railsBitmap != null) {
             Text(
                 text = "Hardware Power Rails (ODPM)",
                 style = TextStyle(color = secondaryText, fontSize = 10.sp, fontWeight = FontWeight.Medium),
                 maxLines = 1
             )
             Spacer(GlanceModifier.height(4.dp))
-            val railsBmp = WidgetChartRenderer.renderStackedRails(snapshot.subsystemSlices, 420, 26, trackColor)
             Image(
-                provider = ImageProvider(railsBmp),
+                provider = ImageProvider(railsBitmap),
                 contentDescription = "ODPM rails",
                 contentScale = ContentScale.FillBounds,
                 modifier = GlanceModifier.fillMaxWidth().height(14.dp)
@@ -487,12 +534,12 @@ private fun LargeWidgetContent(
                 ) {
                     Text(
                         text = label,
-                        style = TextStyle(color = secondaryText, fontSize = 10.sp),
+                        style = TextStyle(color = chipSecondaryText, fontSize = 10.sp),
                         maxLines = 1
                     )
                     Text(
                         text = value,
-                        style = TextStyle(color = primaryText, fontSize = 13.sp, fontWeight = FontWeight.Bold),
+                        style = TextStyle(color = chipPrimaryText, fontSize = 13.sp, fontWeight = FontWeight.Bold),
                         maxLines = 1
                     )
                 }
@@ -501,7 +548,11 @@ private fun LargeWidgetContent(
 
         Spacer(GlanceModifier.height(8.dp))
         Text(
-            text = "${bound.subValue}  •  ${bound.screenSplitSummary}",
+            text = if (config.showScreenSplit) {
+                "${bound.subValue}  •  ${bound.screenSplitSummary}"
+            } else {
+                bound.subValue
+            },
             style = TextStyle(color = secondaryText, fontSize = 10.sp),
             maxLines = 1
         )

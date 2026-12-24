@@ -15,6 +15,7 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -41,7 +42,7 @@ fun SystemScreen(
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         // CPU & Headroom
-        item {
+        item(key = "cpu_card") {
             PixelCard(modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.fillMaxWidth()) {
                     SectionHeader(
@@ -55,8 +56,8 @@ fun SystemScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         RadialGauge(
-                            progress = (snapshot.cpuLoadPct / 100.0).toFloat(),
-                            centerLabel = String.format(Locale.US, "%.0f%%", snapshot.cpuLoadPct),
+                            progress = ((snapshot.measuredCpuLoadPct ?: 0.0) / 100.0).toFloat(),
+                            centerLabel = snapshot.measuredCpuLoadPct?.let { String.format(Locale.US, "%.0f%%", it) } ?: "—",
                             subLabel = "CPU Load"
                         )
                         RadialGauge(
@@ -96,7 +97,7 @@ fun SystemScreen(
                                     )
                                     Text(
                                         text = String.format(Locale.US, "%.1f%%", proc.cpuPct),
-                                        style = MaterialTheme.typography.labelMedium,
+                                        style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
                                         fontWeight = FontWeight.SemiBold,
                                         color = MaterialTheme.colorScheme.primary
                                     )
@@ -109,7 +110,7 @@ fun SystemScreen(
         }
 
         // Memory (RAM & Swap/ZRAM)
-        item {
+        item(key = "memory_card") {
             PixelCard(modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.fillMaxWidth()) {
                     SectionHeader(
@@ -157,7 +158,7 @@ fun SystemScreen(
                     if (snapshot.topMemoryProcesses.isNotEmpty()) {
                         Spacer(Modifier.height(14.dp))
                         Text(
-                            text = "Top Memory Apps (PSS)",
+                            text = "Top Memory Apps (RSS)",
                             style = MaterialTheme.typography.labelLarge,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -177,7 +178,7 @@ fun SystemScreen(
                                     )
                                     Text(
                                         text = String.format(Locale.US, "%.0f MB", proc.memoryMb),
-                                        style = MaterialTheme.typography.labelMedium,
+                                        style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
                                         fontWeight = FontWeight.SemiBold,
                                         color = MaterialTheme.colorScheme.primary
                                     )
@@ -190,7 +191,7 @@ fun SystemScreen(
         }
 
         // Pixel Thermal HAL & Cooling Devices
-        item {
+        item(key = "thermal_card") {
             PixelCard(modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.fillMaxWidth()) {
                     SectionHeader(
@@ -233,7 +234,7 @@ fun SystemScreen(
                                                     append(String.format(Locale.US, " / %.0f°", it))
                                                 }
                                             },
-                                            style = MaterialTheme.typography.labelMedium,
+                                            style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
                                             fontWeight = FontWeight.SemiBold,
                                             color = if (sensor.status > 0) {
                                                 MaterialTheme.colorScheme.error
@@ -260,7 +261,9 @@ fun SystemScreen(
                         }
                     }
 
-                    val activeCaps = snapshot.coolingDevices.filter { it.value > 0L }
+                    val activeCaps = remember(snapshot.coolingDevices) {
+                        snapshot.coolingDevices.filter { it.value > 0L }
+                    }
                     if (activeCaps.isNotEmpty()) {
                         Spacer(Modifier.height(12.dp))
                         Text(
@@ -278,7 +281,7 @@ fun SystemScreen(
                                     Text(dev.displayName, style = MaterialTheme.typography.bodySmall)
                                     Text(
                                         text = formatCoolingValue(dev.value),
-                                        style = MaterialTheme.typography.labelSmall,
+                                        style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
                                 }
@@ -290,7 +293,7 @@ fun SystemScreen(
         }
 
         // Network Throughput
-        item {
+        item(key = "network_card") {
             PixelCard(modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.fillMaxWidth()) {
                     SectionHeader(
@@ -331,7 +334,7 @@ fun SystemScreen(
         }
 
         // Storage & Bluetooth
-        item {
+        item(key = "storage_bt_row") {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(12.dp)
@@ -342,7 +345,7 @@ fun SystemScreen(
                         Spacer(Modifier.height(8.dp))
                         Text(
                             text = String.format(Locale.US, "%.0f / %.0f GB", snapshot.storage.usedGb, snapshot.storage.totalGb),
-                            style = MaterialTheme.typography.titleMedium,
+                            style = MaterialTheme.typography.titleMedium.copy(fontFeatureSettings = "tnum"),
                             fontWeight = FontWeight.Bold
                         )
                         Spacer(Modifier.height(6.dp))
@@ -387,7 +390,7 @@ fun SystemScreen(
                                     Spacer(Modifier.width(4.dp))
                                     Text(
                                         text = dev.batteryPct?.let { "$it%" } ?: "On",
-                                        style = MaterialTheme.typography.labelSmall,
+                                        style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
                                         fontWeight = FontWeight.SemiBold,
                                         color = MaterialTheme.colorScheme.primary
                                     )

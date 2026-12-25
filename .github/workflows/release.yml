@@ -1,0 +1,139 @@
+name: Release APK
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+jobs:
+  publish-release:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@748248ddd2a24f49513d8f472f81c3a07d4d50e1 # v4.4.4
+
+      - name: Install Android SDK 36 & Build Tools 35.0.0
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;35.0.0"
+
+      - name: Run unit tests and build R8-minified Release APK
+        run: ./gradlew testDebugUnitTest assembleRelease --no-daemon
+
+      - name: Align, sign, and verify zero-INTERNET Release APK
+        env:
+          KS_B64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          KS_PASS: ${{ secrets.RELEASE_KEYSTORE_PASSWORD }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [ -z "$KS_B64" ] || [ -z "$KS_PASS" ]; then
+            echo "Missing RELEASE_KEYSTORE_BASE64 or RELEASE_KEYSTORE_PASSWORD secret" >&2
+            exit 1
+          fi
+
+          MANIFEST="app/build/intermediates/merged_manifests/release/processReleaseManifest/AndroidManifest.xml"
+          UNSIGNED_APK="app/build/outputs/apk/release/app-release-unsigned.apk"
+          OUT_DIR="$RUNNER_TEMP/release-out"
+          KS_FILE="$RUNNER_TEMP/release.jks"
+          mkdir -p "$OUT_DIR"
+
+          printf '%s' "$KS_B64" | base64 -d > "$KS_FILE"
+          chmod 600 "$KS_FILE"
+
+          ALIGNED_APK="$OUT_DIR/aligned.apk"
+          VERSIONED_APK="$OUT_DIR/pixel-stats-${TAG_NAME}.apk"
+          LATEST_APK="$OUT_DIR/pixel-stats.apk"
+
+          "$ANDROID_HOME/build-tools/35.0.0/zipalign" -p -f 4 "$UNSIGNED_APK" "$ALIGNED_APK"
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" sign \
+            --ks "$KS_FILE" \
+            --ks-key-alias pixelstats \
+            --ks-pass env:KS_PASS \
+            --key-pass env:KS_PASS \
+            --out "$VERSIONED_APK" \
+            "$ALIGNED_APK"
+          rm -f "$ALIGNED_APK" "$KS_FILE"
+
+          "$ANDROID_HOME/build-tools/35.0.0/zipalign" -c 4 "$VERSIONED_APK"
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose "$VERSIONED_APK"
+
+          python3 - "$MANIFEST" <<'PY'
+          import sys
+          import xml.etree.ElementTree as ET
+
+          root = ET.parse(sys.argv[1]).getroot()
+          perms = {
+              e.get("{http://schemas.android.com/apk/res/android}name")
+              for e in root
+              if e.tag in {"uses-permission", "uses-permission-sdk-23", "uses-permission-sdk-m"}
+          }
+          if "android.permission.INTERNET" in perms:
+              raise SystemExit("Unexpected INTERNET permission in merged release manifest")
+          print("Verified release manifest:", sorted(p for p in perms if p))
+          PY
+
+          PERM_OUT="$OUT_DIR/signed-apk-permissions.txt"
+          "$ANDROID_HOME/build-tools/35.0.0/aapt2" dump permissions "$VERSIONED_APK" > "$PERM_OUT"
+          python3 - "$PERM_OUT" <<'PY'
+          import sys
+
+          text = open(sys.argv[1], encoding="utf-8").read()
+          if "package: com.pixelstats.app" not in text:
+              raise SystemExit("Missing expected package header in aapt2 permission dump")
+          if "android.permission.INTERNET" in text:
+              raise SystemExit("Unexpected INTERNET permission in signed release APK")
+          print("Verified signed release APK permissions")
+          PY
+
+          cp "$VERSIONED_APK" "$LATEST_APK"
+          (cd "$OUT_DIR" && sha256sum "pixel-stats-${TAG_NAME}.apk" "pixel-stats.apk" > SHA256SUMS.txt)
+
+      - name: Clean temporary keystore on exit
+        if: always()
+        run: rm -f "$RUNNER_TEMP/release.jks"
+
+      - name: Create GitHub Release with signed APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          OUT_DIR="$RUNNER_TEMP/release-out"
+          APK_SHA="$(awk '/pixel-stats-'"${TAG_NAME}"'\.apk/ {print $1}' "$OUT_DIR/SHA256SUMS.txt")"
+          NOTES_FILE="$OUT_DIR/notes.md"
+          cat > "$NOTES_FILE" <<EOF
+          ## Pixel Stats \`${TAG_NAME}\`
+
+          Signed, R8-minified Material You system & power monitor for Pixel phones (Android 15–17).
+
+          - **Zero \`android.permission.INTERNET\`** verified on merged manifest & signed APK (\`aapt2 dump permissions\`), with cloud backup & device transfer disabled.
+          - **1-tap Master \`On\`/\`Off\` switch** in the top bar + **Quick Power & Feature Controls** sheet to pause individual subsystems or turn Pixel Stats completely off.
+          - **32-channel Pixel ODPM power rails**, 7-day Room v3 history, customizable 2×2 / 4×2 / 4×4 Jetpack Glance widgets, optional read-only Shizuku diagnostics, and Self-Monitor overhead tracking.
+
+          ### Checksums
+          - \`pixel-stats-${TAG_NAME}.apk\` / \`pixel-stats.apk\` SHA-256: \`${APK_SHA}\`
+          EOF
+
+          gh release create "$TAG_NAME" \
+            "$OUT_DIR/pixel-stats-${TAG_NAME}.apk" \
+            "$OUT_DIR/pixel-stats.apk" \
+            "$OUT_DIR/SHA256SUMS.txt" \
+            --repo "${{ github.repository }}" \
+            --title "Pixel Stats ${TAG_NAME}" \
+            --notes-file "$NOTES_FILE"

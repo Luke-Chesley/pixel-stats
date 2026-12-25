@@ -266,12 +266,13 @@ class ShizukuBridge internal constructor(
 
     @Volatile
     private var isForegroundActive: Boolean = false
+    internal val foregroundActive: Boolean get() = isForegroundActive
 
     @Volatile
     private var backoffUntilElapsedMs: Long = 0L
     internal val backoffUntilMs: Long get() = backoffUntilElapsedMs
 
-    private val binderExecutor = Executors.newSingleThreadExecutor { runnable ->
+    private val binderExecutor = Executors.newCachedThreadPool { runnable ->
         Thread(runnable, "ps-shizuku-binder").apply { isDaemon = true }
     }
     private val unbindExecutor = Executors.newSingleThreadExecutor { runnable ->

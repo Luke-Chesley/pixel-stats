@@ -1,6 +1,7 @@
 package com.pixelstats.app.ui
 
 import android.app.Application
+import android.os.SystemClock
 import androidx.glance.appwidget.updateAll
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -8,6 +9,7 @@ import com.pixelstats.app.PixelStatsApp
 import com.pixelstats.app.data.sampling.SamplingScheduler
 import com.pixelstats.app.domain.AggregatedStats
 import com.pixelstats.app.domain.AggregationEngine
+import com.pixelstats.app.domain.FeatureControlState
 import com.pixelstats.app.domain.LiveTelemetrySnapshot
 import com.pixelstats.app.domain.PollingProfile
 import com.pixelstats.app.domain.TimeWindow
@@ -21,6 +23,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -38,11 +41,19 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
         initialValue = PollingProfile.BALANCED
     )
 
-    val shizukuEnabled: StateFlow<Boolean> = repo.prefs.shizukuEnabled.stateIn(
+    val featureControls: StateFlow<FeatureControlState> = repo.prefs.featureControls.stateIn(
         scope = viewModelScope,
-        started = SharingStarted.WhileSubscribed(5_000L),
-        initialValue = false
+        started = SharingStarted.Eagerly,
+        initialValue = FeatureControlState(shizukuEnabled = false)
     )
+
+    val shizukuEnabled: StateFlow<Boolean> = featureControls
+        .map { it.shizukuEnabled }
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5_000L),
+            initialValue = false
+        )
 
     private val _selectedWindow = MutableStateFlow(TimeWindow.ONE_HOUR)
     val selectedWindow: StateFlow<TimeWindow> = _selectedWindow.asStateFlow()
@@ -66,12 +77,35 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
     private var aggregationJob: Job? = null
     private var manualRefreshJob: Job? = null
     private var currentTab: Int = 0
+    private var isActivityStarted: Boolean = false
+    private var lastPollElapsedMs: Long = 0L
+
+    init {
+        viewModelScope.launch {
+            featureControls.collect { controls ->
+                if (!controls.masterEnabled) {
+                    pollingJob?.cancel()
+                    pollingJob = null
+                    repo.shizuku.setForegroundActive(false)
+                } else if (isActivityStarted && pollingJob?.isActive != true) {
+                    launchPollingLoop()
+                }
+            }
+        }
+    }
+
+    fun syncInitialTab(tab: Int) {
+        val next = tab.coerceIn(0, 3)
+        currentTab = next
+        repo.setActiveTab(next)
+    }
 
     fun setActiveTab(tab: Int) {
         val next = tab.coerceIn(0, 3)
         if (currentTab == next) return
         currentTab = next
         repo.setActiveTab(next)
+        if (!featureControls.value.masterEnabled) return
         if (pollingJob?.isActive == true) {
             viewModelScope.launch {
                 val snap = repo.collectSample(
@@ -80,25 +114,56 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
                     isBackground = false
                 )
                 appendLiveRings(snap)
+                if (next == 0 || next == 3) {
+                    refreshAggregation(_selectedWindow.value)
+                }
+                if (next == 3) {
+                    refreshPlacedWidgets()
+                }
             }
+        } else if (next == 3) {
+            viewModelScope.launch { refreshPlacedWidgets() }
         }
     }
 
     fun startForegroundPolling() {
+        isActivityStarted = true
+        if (!featureControls.value.masterEnabled) {
+            repo.shizuku.setForegroundActive(false)
+            pollingJob?.cancel()
+            pollingJob = null
+            return
+        }
+        launchPollingLoop()
+    }
+
+    private fun launchPollingLoop() {
         repo.shizuku.setForegroundActive(true)
         if (pollingJob?.isActive == true) return
         pollingJob = viewModelScope.launch {
             var tick = 0
             while (isActive) {
+                if (!featureControls.value.masterEnabled) {
+                    repo.shizuku.setForegroundActive(false)
+                    break
+                }
+                val nowElapsed = SystemClock.elapsedRealtime()
+                val shouldForceDeep = tick == 0 &&
+                    (lastPollElapsedMs == 0L || (nowElapsed - lastPollElapsedMs) >= 15_000L)
                 val snap = repo.collectSample(
-                    forceDeepShizuku = (tick == 0),
+                    forceDeepShizuku = shouldForceDeep,
                     persistToDb = true,
                     isBackground = false
                 )
+                lastPollElapsedMs = SystemClock.elapsedRealtime()
                 appendLiveRings(snap)
                 if (tick % 3 == 0) {
-                    refreshAggregation(_selectedWindow.value)
-                    refreshPlacedWidgets()
+                    if (currentTab == 0 || currentTab == 3) {
+                        refreshAggregation(_selectedWindow.value)
+                    }
+                    if (currentTab == 3) {
+                        refreshPlacedWidgets()
+                    }
                 }
                 tick++
                 delay(pollingProfile.value.foregroundPollMs.coerceAtLeast(1_500L))
@@ -107,6 +172,7 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun stopForegroundPolling() {
+        isActivityStarted = false
         repo.shizuku.setForegroundActive(false)
         pollingJob?.cancel()
         pollingJob = null
@@ -121,6 +187,7 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun forceRefreshNow() {
+        if (!featureControls.value.masterEnabled) return
         if (manualRefreshJob?.isActive == true) return
         manualRefreshJob = viewModelScope.launch {
             repo.shizuku.clearBackoff()
@@ -129,27 +196,26 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
                 persistToDb = true,
                 isBackground = false
             )
+            lastPollElapsedMs = SystemClock.elapsedRealtime()
             appendLiveRings(snap)
             refreshAggregation(_selectedWindow.value)
             refreshPlacedWidgets()
-            updateAllHomeWidgets()
-        }
-    }
-
-    fun requestShizukuPermission() {
-        if (!shizukuEnabled.value) return
-        repo.shizuku.clearBackoff()
-        repo.shizuku.requestPermission()
-        viewModelScope.launch {
-            delay(1_200L)
-            if (shizukuEnabled.value) {
-                forceRefreshNow()
+            if (featureControls.value.isEffectivelyWidgetsActive) {
+                updateAllHomeWidgets()
             }
         }
     }
 
+    fun requestShizukuPermission() {
+        val controls = featureControls.value
+        if (!controls.isEffectivelyShizukuActive) return
+        repo.shizuku.clearBackoff()
+        repo.shizuku.requestPermission()
+    }
+
     fun testShizukuConnection() {
-        if (!shizukuEnabled.value) return
+        val controls = featureControls.value
+        if (!controls.isEffectivelyShizukuActive) return
         viewModelScope.launch {
             repo.shizuku.clearBackoff()
             repo.shizuku.ensureConnected()
@@ -160,17 +226,98 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
     fun setPollingProfile(profile: PollingProfile) {
         viewModelScope.launch {
             repo.prefs.setPollingProfile(profile)
-            SamplingScheduler.schedule(app, profile)
+            if (featureControls.value.isEffectivelyBackgroundActive && profile.backgroundIntervalMinutes > 0L) {
+                SamplingScheduler.schedule(app, profile)
+            } else {
+                SamplingScheduler.cancel(app)
+            }
+        }
+    }
+
+    fun setMasterEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            repo.setMasterEnabledPreference(enabled)
+            if (!enabled) {
+                pollingJob?.cancel()
+                pollingJob = null
+                repo.shizuku.setForegroundActive(false)
+                SamplingScheduler.cancel(app)
+                updateAllHomeWidgets()
+            } else {
+                if (featureControls.value.backgroundSyncEnabled && pollingProfile.value.backgroundIntervalMinutes > 0L) {
+                    SamplingScheduler.schedule(app, pollingProfile.value)
+                }
+                if (isActivityStarted) {
+                    launchPollingLoop()
+                }
+                forceRefreshNow()
+            }
+        }
+    }
+
+    fun setBackgroundSyncEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            repo.setBackgroundSyncEnabledPreference(enabled)
+            if (enabled && featureControls.value.masterEnabled && pollingProfile.value.backgroundIntervalMinutes > 0L) {
+                SamplingScheduler.schedule(app, pollingProfile.value)
+            } else {
+                SamplingScheduler.cancel(app)
+            }
+        }
+    }
+
+    fun setHistoryLoggingEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            repo.setHistoryLoggingEnabledPreference(enabled)
+        }
+    }
+
+    fun setOdpmRailsEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            repo.setOdpmRailsEnabledPreference(enabled)
+            if (enabled && featureControls.value.masterEnabled) {
+                repo.collectSample(forceDeepShizuku = false, persistToDb = false, isBackground = false)
+            }
+            if (featureControls.value.isEffectivelyWidgetsActive) {
+                updateAllHomeWidgets()
+            }
         }
     }
 
     fun setShizukuEnabled(enabled: Boolean) {
         viewModelScope.launch {
             repo.setShizukuEnabledPreference(enabled)
+            if (enabled && featureControls.value.masterEnabled) {
+                forceRefreshNow()
+            } else if (featureControls.value.masterEnabled) {
+                repo.collectSample(forceDeepShizuku = false, persistToDb = false, isBackground = false)
+                if (featureControls.value.isEffectivelyWidgetsActive) {
+                    updateAllHomeWidgets()
+                }
+            }
+        }
+    }
+
+    fun setWidgetUpdatesEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            repo.setWidgetUpdatesEnabledPreference(enabled)
+            updateAllHomeWidgets()
+        }
+    }
+
+    fun setAllOptionalFeatures(enabled: Boolean) {
+        viewModelScope.launch {
+            repo.setAllOptionalFeaturesPreference(enabled)
             if (enabled) {
+                if (pollingProfile.value.backgroundIntervalMinutes > 0L) {
+                    SamplingScheduler.schedule(app, pollingProfile.value)
+                }
+                if (isActivityStarted) {
+                    launchPollingLoop()
+                }
                 forceRefreshNow()
             } else {
-                repo.collectSample(forceDeepShizuku = false, persistToDb = false, isBackground = false)
+                SamplingScheduler.cancel(app)
                 updateAllHomeWidgets()
             }
         }

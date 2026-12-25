@@ -11,6 +11,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.retryWhen
 import kotlinx.coroutines.launch
 
@@ -25,7 +26,7 @@ class PixelStatsApp : Application() {
     lateinit var repository: TelemetryRepository
         private set
 
-    private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    internal val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     override fun onCreate() {
         super.onCreate()
@@ -39,14 +40,20 @@ class PixelStatsApp : Application() {
             shizuku = shizukuBridge
         )
         appScope.launch {
-            preferences.pollingProfile
+            combine(preferences.pollingProfile, preferences.featureControls) { profile, features ->
+                profile to features
+            }
                 .retryWhen { cause, attempt ->
                     if (cause is CancellationException) throw cause
                     delay(minOf(30_000L, 500L * (1L shl minOf(attempt.toInt(), 6))))
                     true
                 }
-                .collect { savedProfile ->
-                    SamplingScheduler.schedule(this@PixelStatsApp, savedProfile)
+                .collect { (savedProfile, features) ->
+                    if (!features.isEffectivelyBackgroundActive || savedProfile.backgroundIntervalMinutes <= 0L) {
+                        SamplingScheduler.cancel(this@PixelStatsApp)
+                    } else {
+                        SamplingScheduler.schedule(this@PixelStatsApp, savedProfile)
+                    }
                 }
         }
     }

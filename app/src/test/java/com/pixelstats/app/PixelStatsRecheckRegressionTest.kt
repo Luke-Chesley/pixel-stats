@@ -159,10 +159,14 @@ class PixelStatsRecheckRegressionTest {
             sample: TelemetrySampleEntity,
             pruneCutoffMs: Long?,
             buildSelfMetric: () -> SelfMetricEntity
-        ) {
+        ): com.pixelstats.app.data.PersistedSampleIds {
             onRecord()
             recordedSamples += sample
             recordedSelf += buildSelfMetric()
+            return com.pixelstats.app.data.PersistedSampleIds(
+                sampleId = recordedSamples.size.toLong(),
+                selfMetricId = recordedSelf.size.toLong()
+            )
         }
 
         override suspend fun getWindowHistorySnapshot(window: TimeWindow, nowWallMs: Long) =

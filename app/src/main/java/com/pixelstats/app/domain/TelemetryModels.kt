@@ -125,6 +125,26 @@ enum class PollingProfile(
     }
 }
 
+data class FeatureControlState(
+    val masterEnabled: Boolean = true,
+    val backgroundSyncEnabled: Boolean = true,
+    val historyLoggingEnabled: Boolean = true,
+    val odpmRailsEnabled: Boolean = true,
+    val shizukuEnabled: Boolean = true,
+    val widgetUpdatesEnabled: Boolean = true
+) {
+    val isEffectivelyBackgroundActive: Boolean
+        get() = masterEnabled && backgroundSyncEnabled
+    val isEffectivelyShizukuActive: Boolean
+        get() = masterEnabled && shizukuEnabled
+    val isEffectivelyHistoryActive: Boolean
+        get() = masterEnabled && historyLoggingEnabled
+    val isEffectivelyOdpmActive: Boolean
+        get() = masterEnabled && odpmRailsEnabled
+    val isEffectivelyWidgetsActive: Boolean
+        get() = masterEnabled && widgetUpdatesEnabled
+}
+
 data class WidgetConfig(
     val appWidgetId: Int,
     val sizeClass: String = "compact",
@@ -253,6 +273,21 @@ data class WidgetConfig(
             out += TelemetryModule.POWER_RAILS
         }
         return out
+    }
+
+    fun needsAggregatedStats(): Boolean {
+        val s = sanitize(this)
+        if (s.showScreenSplit) return true
+        if (s.primaryModule == TelemetryModule.POWER) return true
+        if (s.aggregation != WidgetAggregation.LIVE) return true
+        val chartUsesSeries = s.chartType == WidgetChartType.SPARKLINE || s.chartType == WidgetChartType.BAR
+        val nonHistoryModules = setOf(
+            TelemetryModule.APP_DRAIN,
+            TelemetryModule.POWER_RAILS,
+            TelemetryModule.STORAGE,
+            TelemetryModule.BLUETOOTH
+        )
+        return chartUsesSeries && s.primaryModule !in nonHistoryModules
     }
 }
 
@@ -488,5 +523,6 @@ data class LiveTelemetrySnapshot(
     val railsWarmingUp: Boolean = false,
     val railsIntervalSec: Double? = null,
     val measuredCpuLoadPct: Double? = null,
-    val railsAreConsumerEstimates: Boolean = false
+    val railsAreConsumerEstimates: Boolean = false,
+    val monitoringEnabled: Boolean = true
 )

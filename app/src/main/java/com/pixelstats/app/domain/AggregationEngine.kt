@@ -57,19 +57,28 @@ object AggregationEngine {
         }
 
         val sorted = ensureSortedByTimestamp(samples)
-        val validDischarge = sorted.filter { !it.isCharging && it.currentValid && it.powerMw >= 0.0 }
-        val validCharging = sorted.filter { it.currentValid && (it.isCharging || it.powerMw < 0.0) }
 
-        val hasDischargePower = validDischarge.isNotEmpty()
-        val isChargingOnly = !hasDischargePower && validCharging.isNotEmpty()
-        val peakPower = if (hasDischargePower) validDischarge.maxOf { it.powerMw } else 0.0
-        val minPower = if (hasDischargePower) validDischarge.minOf { it.powerMw } else 0.0
-        val avgChargePowerMw = if (validCharging.isNotEmpty()) {
-            validCharging.map { abs(it.powerMw) }.average()
-        } else 0.0
-        val peakChargePowerMw = if (validCharging.isNotEmpty()) {
-            validCharging.maxOf { abs(it.powerMw) }
-        } else 0.0
+        var validDischargeCount = 0
+        var dischargePowerSum = 0.0
+        var peakPower = 0.0
+        var minPower = Double.POSITIVE_INFINITY
+        var validChargingCount = 0
+        var chargePowerSum = 0.0
+        var peakChargePowerMw = 0.0
+        var tempSum = 0.0
+        var peakTemp = Double.NEGATIVE_INFINITY
+        var validCpuCount = 0
+        var cpuSum = 0.0
+        var peakCpu = 0.0
+        var ramSum = 0.0
+        var peakRam = 0.0
+
+        val powerPoints = ArrayList<TimedPoint>(sorted.size)
+        val batteryPoints = ArrayList<TimedPoint>(sorted.size)
+        val tempPoints = ArrayList<TimedPoint>(sorted.size)
+        val cpuPoints = ArrayList<TimedPoint>(sorted.size)
+        val ramPoints = ArrayList<TimedPoint>(sorted.size)
+        val netPoints = ArrayList<TimedPoint>(sorted.size)
 
         var totalEnergyMwh = 0.0
         var totalDrainMah = 0.0
@@ -125,6 +134,10 @@ object AggregationEngine {
             val curr = sorted[i]
             val currValidDischarge = !curr.isCharging && curr.currentValid && curr.powerMw >= 0.0
             if (currValidDischarge) {
+                validDischargeCount++
+                dischargePowerSum += curr.powerMw
+                if (curr.powerMw > peakPower) peakPower = curr.powerMw
+                if (curr.powerMw < minPower) minPower = curr.powerMw
                 if (curr.isScreenOn) {
                     screenOnPowerSum += curr.powerMw
                     screenOnCount++
@@ -133,6 +146,36 @@ object AggregationEngine {
                     screenOffCount++
                 }
             }
+            if (curr.currentValid && (curr.isCharging || curr.powerMw < 0.0)) {
+                val mag = abs(curr.powerMw)
+                validChargingCount++
+                chargePowerSum += mag
+                if (mag > peakChargePowerMw) peakChargePowerMw = mag
+            }
+            if (curr.currentValid) {
+                powerPoints.add(TimedPoint(curr.timestampMs, abs(curr.powerMw).toFloat()))
+            }
+
+            batteryPoints.add(TimedPoint(curr.timestampMs, curr.batteryLevelPct.toFloat()))
+
+            val effTemp = if (curr.skinTempC > 0.0) curr.skinTempC else curr.batteryTempC
+            tempSum += effTemp
+            if (effTemp > peakTemp) peakTemp = effTemp
+            tempPoints.add(TimedPoint(curr.timestampMs, effTemp.toFloat()))
+
+            if (curr.cpuValid) {
+                validCpuCount++
+                cpuSum += curr.cpuLoadPct
+                if (curr.cpuLoadPct > peakCpu) peakCpu = curr.cpuLoadPct
+                cpuPoints.add(TimedPoint(curr.timestampMs, curr.cpuLoadPct.toFloat()))
+            }
+
+            val ramPct = if (curr.ramTotalMb > 0) (curr.ramUsedMb.toDouble() / curr.ramTotalMb * 100.0) else 0.0
+            ramSum += ramPct
+            if (ramPct > peakRam) peakRam = ramPct
+            ramPoints.add(TimedPoint(curr.timestampMs, ramPct.toFloat()))
+
+            netPoints.add(TimedPoint(curr.timestampMs, (curr.rxBytesPerSec + curr.txBytesPerSec) / 1024f))
 
             if (!curr.isCharging) {
                 val prevSeg = segLast
@@ -219,6 +262,12 @@ object AggregationEngine {
         flushUnpluggedSegment()
         flushStateRun()
 
+        val hasDischargePower = validDischargeCount > 0
+        val isChargingOnly = !hasDischargePower && validChargingCount > 0
+        val effectivePeakPower = if (hasDischargePower) peakPower else 0.0
+        val effectiveMinPower = if (hasDischargePower && minPower.isFinite()) minPower else 0.0
+        val avgChargePowerMw = if (validChargingCount > 0) chargePowerSum / validChargingCount else 0.0
+
         val coveredHours = coveredDischargingMs / 3_600_000.0
         val avgPower: Double
         val isPowerEstimated: Boolean
@@ -227,8 +276,8 @@ object AggregationEngine {
                 avgPower = totalEnergyMwh / coveredHours
                 isPowerEstimated = missingPowerMs > 0L
             }
-            validDischarge.isNotEmpty() -> {
-                avgPower = validDischarge.map { it.powerMw }.average()
+            validDischargeCount > 0 -> {
+                avgPower = dischargePowerSum / validDischargeCount
                 isPowerEstimated = true
             }
             else -> {
@@ -274,34 +323,21 @@ object AggregationEngine {
             0.0
         }
 
-        val avgTemp = sorted.map { if (it.skinTempC > 0.0) it.skinTempC else it.batteryTempC }.average()
-        val peakTemp = sorted.maxOf { if (it.skinTempC > 0.0) it.skinTempC else it.batteryTempC }
+        val avgTemp = tempSum / sorted.size
+        val effectivePeakTemp = if (peakTemp.isFinite()) peakTemp else 0.0
 
-        val validCpuSamples = sorted.filter { it.cpuValid }
-        val hasCpuHistory = validCpuSamples.isNotEmpty()
-        val avgCpu = if (hasCpuHistory) validCpuSamples.map { it.cpuLoadPct }.average() else 0.0
-        val peakCpu = validCpuSamples.maxOfOrNull { it.cpuLoadPct } ?: 0.0
+        val hasCpuHistory = validCpuCount > 0
+        val avgCpu = if (hasCpuHistory) cpuSum / validCpuCount else 0.0
 
-        val ramPcts = sorted.map {
-            if (it.ramTotalMb > 0) (it.ramUsedMb.toDouble() / it.ramTotalMb * 100.0) else 0.0
-        }
-        val avgRam = ramPcts.average()
-        val peakRam = ramPcts.maxOrNull() ?: 0.0
-
+        val avgRam = ramSum / sorted.size
         val sortedSelf = ensureSelfSortedByTimestamp(selfMetrics)
-        val powerPoints = sorted.filter { it.currentValid }.map {
-            TimedPoint(it.timestampMs, abs(it.powerMw).toFloat())
-        }
-        val cpuPoints = validCpuSamples.map {
-            TimedPoint(it.timestampMs, it.cpuLoadPct.toFloat())
-        }
 
         return AggregatedStats(
             window = window,
             sampleCount = sorted.size,
             avgPowerMw = avgPower,
-            peakPowerMw = peakPower,
-            minPowerMw = minPower,
+            peakPowerMw = effectivePeakPower,
+            minPowerMw = effectiveMinPower,
             totalEnergyMwh = totalEnergyMwh,
             totalDrainMah = totalDrainMah,
             screenOnAvgPowerMw = screenOnAvgMw,
@@ -311,29 +347,15 @@ object AggregationEngine {
             screenOnDrainPctPerHr = screenOnDrainRate,
             screenOffDrainPctPerHr = screenOffDrainRate,
             avgTempC = avgTemp,
-            peakTempC = peakTemp,
+            peakTempC = effectivePeakTemp,
             avgCpuPct = avgCpu,
             avgRamPct = avgRam,
             powerSeriesMw = downsampleByTime(powerPoints, maxChartPoints),
-            batterySeriesPct = downsampleByTime(
-                sorted.map { TimedPoint(it.timestampMs, it.batteryLevelPct.toFloat()) },
-                maxChartPoints
-            ),
-            tempSeriesC = downsampleByTime(
-                sorted.map {
-                    TimedPoint(it.timestampMs, (if (it.skinTempC > 0.0) it.skinTempC else it.batteryTempC).toFloat())
-                },
-                maxChartPoints
-            ),
+            batterySeriesPct = downsampleByTime(batteryPoints, maxChartPoints),
+            tempSeriesC = downsampleByTime(tempPoints, maxChartPoints),
             cpuSeriesPct = downsampleByTime(cpuPoints, maxChartPoints),
-            ramSeriesPct = downsampleByTime(
-                sorted.indices.map { idx -> TimedPoint(sorted[idx].timestampMs, ramPcts[idx].toFloat()) },
-                maxChartPoints
-            ),
-            netSeriesKbps = downsampleByTime(
-                sorted.map { TimedPoint(it.timestampMs, (it.rxBytesPerSec + it.txBytesPerSec) / 1024f) },
-                maxChartPoints
-            ),
+            ramSeriesPct = downsampleByTime(ramPoints, maxChartPoints),
+            netSeriesKbps = downsampleByTime(netPoints, maxChartPoints),
             selfOverheadSeriesMs = downsampleByTime(
                 sortedSelf.map { TimedPoint(it.timestampMs, it.sampleDurationMs.toFloat()) },
                 maxChartPoints
@@ -354,7 +376,7 @@ object AggregationEngine {
             isScreenOffRateEstimated = isScreenOffRateEstimated,
             missingPowerMinutes = missingPowerMs / 60_000.0,
             hasCpuHistory = hasCpuHistory,
-            validCpuSampleCount = validCpuSamples.size
+            validCpuSampleCount = validCpuCount
         )
     }
 
@@ -388,11 +410,14 @@ object AggregationEngine {
     ): List<Float> {
         if (points.isEmpty() || maxPoints <= 0) return emptyList()
         if (points.size == 1) return listOf(points[0].value)
-        val sorted = if (points.zipWithNext().any { (a, b) -> b.timestampMs < a.timestampMs }) {
-            points.sortedBy { it.timestampMs }
-        } else {
-            points
+        var needsSort = false
+        for (i in 1 until points.size) {
+            if (points[i].timestampMs < points[i - 1].timestampMs) {
+                needsSort = true
+                break
+            }
         }
+        val sorted = if (needsSort) points.sortedBy { it.timestampMs } else points
         val tMin = sorted.first().timestampMs
         val tMax = sorted.last().timestampMs
         val spanMs = tMax - tMin

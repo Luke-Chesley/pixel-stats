@@ -139,8 +139,8 @@ fun subsystemColorArgb(name: String, index: Int): Int = when (name) {
 @Composable
 fun SectionHeader(
     title: String,
-    subtitle: String? = null,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    subtitle: String? = null
 ) {
     Column(modifier = modifier.fillMaxWidth()) {
         Text(
@@ -194,11 +194,29 @@ fun SparklineChart(
     val emptyColor = MaterialTheme.colorScheme.outlineVariant
     val linePath = remember { Path() }
     val fillPath = remember { Path() }
+    val fillBrush = remember(lineColor, fillAlpha) {
+        Brush.verticalGradient(
+            colors = listOf(lineColor.copy(alpha = fillAlpha), Color.Transparent)
+        )
+    }
+    val stats = remember(values) {
+        var finiteCount = 0
+        var minVal = Float.POSITIVE_INFINITY
+        var maxVal = Float.NEGATIVE_INFINITY
+        for (v in values) {
+            if (v.isFinite()) {
+                finiteCount++
+                if (v < minVal) minVal = v
+                if (v > maxVal) maxVal = v
+            }
+        }
+        Triple(finiteCount, minVal, maxVal)
+    }
     Canvas(modifier = modifier) {
         val w = size.width
         val h = size.height
-        val finiteValues = values.filter { it.isFinite() }
-        if (finiteValues.size < 2 || w <= 4f || h <= 4f) {
+        val (finiteCount, minVal, maxVal) = stats
+        if (finiteCount < 2 || w <= 4f || h <= 4f) {
             drawLine(
                 color = emptyColor,
                 start = Offset(0f, h * 0.65f),
@@ -208,17 +226,10 @@ fun SparklineChart(
             return@Canvas
         }
 
-        val minVal = finiteValues.minOrNull() ?: 0f
-        val maxVal = finiteValues.maxOrNull() ?: 1f
         val span = (maxVal - minVal).takeIf { it > 0.001f } ?: 1f
         val padY = h * 0.12f
         val usableH = (h - padY * 2f).coerceAtLeast(1f)
         val stepX = w / (values.size - 1).coerceAtLeast(1)
-        val fillBrush = Brush.verticalGradient(
-            colors = listOf(lineColor.copy(alpha = fillAlpha), Color.Transparent),
-            startY = 0f,
-            endY = h
-        )
         val strokeStyle = Stroke(
             width = strokeWidthDp.toPx(),
             cap = StrokeCap.Round,
@@ -288,12 +299,21 @@ fun MiniBarChart(
     barColor: Color = MaterialTheme.colorScheme.primary
 ) {
     val trackColor = MaterialTheme.colorScheme.surfaceContainerHigh
-    Canvas(modifier = modifier) {
-        if (values.isEmpty()) return@Canvas
+    val prepared = remember(values) {
         val resampled = com.pixelstats.app.domain.AggregationEngine.downsample(values, 24)
-        val finite = resampled.filter { it.isFinite() }
-        if (finite.isEmpty()) return@Canvas
-        val maxVal = (finite.maxOrNull() ?: 1f).coerceAtLeast(0.001f)
+        var maxVal = 0f
+        var hasFinite = false
+        for (v in resampled) {
+            if (v.isFinite()) {
+                hasFinite = true
+                if (v > maxVal) maxVal = v
+            }
+        }
+        Triple(resampled, hasFinite, maxVal.coerceAtLeast(0.001f))
+    }
+    Canvas(modifier = modifier) {
+        val (resampled, hasFinite, maxVal) = prepared
+        if (resampled.isEmpty() || !hasFinite) return@Canvas
         val count = resampled.size
         val gap = 4.dp.toPx()
         val barW = ((size.width - gap * (count - 1)) / count).coerceAtLeast(3f)

@@ -446,7 +446,7 @@ object DumpsysParsers {
     }
 
     private val cpuTotalRegex = Regex("""([\d.]+)%\s+TOTAL:""")
-    private val cpuProcRegex = Regex("""^\s*([\d.]+)%\s+(\d+)/([^:\s]+):""")
+    private val cpuProcRegex = Regex("""^\s*\+?([\d.]+)%\s+(\d+)/([^:\s]+):""")
 
     fun parseCpuInfo(raw: String): CpuInfoResult {
         var total: Double? = null
@@ -530,23 +530,44 @@ object DumpsysParsers {
         return procs.sortedByDescending { it.memoryMb }.take(15)
     }
 
-    fun parseProcMemInfo(raw: String): ProcMemResult {
+    fun parseProcMemInfo(raw: String): ProcMemResult = parseProcMemInfo(raw.lineSequence())
+
+    fun parseProcMemInfo(lines: Sequence<String>): ProcMemResult {
         var totalKb = 0L
         var availKb = 0L
         var swapTotalKb = 0L
         var swapFreeKb = 0L
-        raw.lineSequence().forEach { line ->
-            if (line.length > MAX_LINE_LENGTH) return@forEach
-            val parts = line.trim().split(whitespaceRegex)
-            if (parts.size >= 2) {
-                val value = parts[1].toLongOrNull() ?: return@forEach
-                when (parts[0]) {
-                    "MemTotal:" -> totalKb = value
-                    "MemAvailable:" -> availKb = value
-                    "SwapTotal:" -> swapTotalKb = value
-                    "SwapFree:" -> swapFreeKb = value
+        var foundMask = 0
+        for (line in lines) {
+            if (line.length > MAX_LINE_LENGTH) continue
+            val value = when {
+                line.startsWith("MemTotal:") -> {
+                    foundMask = foundMask or 1
+                    parseProcMemKb(line, "MemTotal:".length)
+                }
+                line.startsWith("MemAvailable:") -> {
+                    foundMask = foundMask or 2
+                    parseProcMemKb(line, "MemAvailable:".length)
+                }
+                line.startsWith("SwapTotal:") -> {
+                    foundMask = foundMask or 4
+                    parseProcMemKb(line, "SwapTotal:".length)
+                }
+                line.startsWith("SwapFree:") -> {
+                    foundMask = foundMask or 8
+                    parseProcMemKb(line, "SwapFree:".length)
+                }
+                else -> continue
+            }
+            if (value != null) {
+                when {
+                    line.startsWith("MemTotal:") -> totalKb = value
+                    line.startsWith("MemAvailable:") -> availKb = value
+                    line.startsWith("SwapTotal:") -> swapTotalKb = value
+                    line.startsWith("SwapFree:") -> swapFreeKb = value
                 }
             }
+            if (foundMask == 15) break
         }
         return ProcMemResult(
             totalMb = totalKb / 1024L,
@@ -554,6 +575,26 @@ object DumpsysParsers {
             swapTotalMb = swapTotalKb / 1024L,
             swapUsedMb = ((swapTotalKb - swapFreeKb).coerceAtLeast(0L)) / 1024L
         )
+    }
+
+    private fun parseProcMemKb(line: String, startIdx: Int): Long? {
+        var i = startIdx
+        val len = line.length
+        while (i < len && line[i].isWhitespace()) i++
+        var num = 0L
+        var digits = 0
+        while (i < len) {
+            val ch = line[i]
+            if (ch in '0'..'9') {
+                if (digits >= 18) return null
+                num = num * 10L + (ch - '0')
+                digits++
+                i++
+            } else {
+                break
+            }
+        }
+        return if (digits > 0) num else null
     }
 
     private val btDeviceRegex =

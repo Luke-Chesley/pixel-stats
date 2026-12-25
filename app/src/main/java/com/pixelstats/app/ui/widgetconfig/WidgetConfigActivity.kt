@@ -317,7 +317,7 @@ private fun WidgetConfigScreen(
 
             // Primary Metric Picker
             item {
-                SectionHeader("Primary Stat / Module", "Choose what this widget highlights")
+                SectionHeader("Primary Stat / Module", subtitle = "Choose what this widget highlights")
                 Spacer(Modifier.height(8.dp))
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -373,7 +373,7 @@ private fun WidgetConfigScreen(
                 item {
                     SectionHeader(
                         "History Window",
-                        if (config.primaryModule == TelemetryModule.APP_DRAIN) {
+                        subtitle = if (config.primaryModule == TelemetryModule.APP_DRAIN) {
                             "Per-app batterystats data always covers the period since last full charge"
                         } else {
                             "This module always displays the latest live reading"
@@ -425,7 +425,7 @@ private fun WidgetConfigScreen(
                 item {
                     SectionHeader(
                         "Secondary Stats (up to 3)",
-                        "Shown in Stat Grid, 4×2, and 4×4 widget layouts"
+                        subtitle = "Shown in Stat Grid, 4×2, and 4×4 widget layouts"
                     )
                     Spacer(Modifier.height(8.dp))
                     FlowRow(

@@ -37,6 +37,12 @@ class SamplingWorker(
         val isInteractive = powerManager.isInteractive
         var samplePersisted = false
         return try {
+            val features = app.preferences.featureControls.first()
+            if (!features.isEffectivelyBackgroundActive) {
+                app.shizukuBridge.unbind()
+                return Result.success()
+            }
+
             val activeWidgets = app.repository.getAllActiveWidgetIds(forceRefresh = true)
             val profile = app.preferences.pollingProfile.first()
 
@@ -55,7 +61,9 @@ class SamplingWorker(
             samplePersisted = true
             app.repository.awaitActiveDiagnostics()
 
-            updateWidgetsPerId(applicationContext)
+            if (features.isEffectivelyWidgetsActive) {
+                updateWidgetsPerId(applicationContext)
+            }
             Result.success()
         } catch (ce: CancellationException) {
             throw ce
@@ -106,6 +114,10 @@ class SamplingWorker(
 
 object SamplingScheduler {
     private const val WORK_NAME = "pixel_stats_periodic_sampler"
+
+    fun cancel(context: Context) {
+        WorkManager.getInstance(context).cancelUniqueWork(WORK_NAME)
+    }
 
     fun schedule(context: Context, profile: PollingProfile = PollingProfile.BALANCED) {
         val wm = WorkManager.getInstance(context)

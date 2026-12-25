@@ -7,6 +7,7 @@ import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.pixelstats.app.domain.FeatureControlState
 import com.pixelstats.app.domain.PollingProfile
 import com.pixelstats.app.domain.TelemetryModule
 import com.pixelstats.app.domain.TimeWindow
@@ -26,8 +27,19 @@ private val Context.pixelStatsDataStore: DataStore<Preferences> by preferencesDa
 interface TelemetryPreferences {
     val pollingProfile: Flow<PollingProfile>
     val shizukuEnabled: Flow<Boolean>
+    val featureControls: Flow<FeatureControlState>
+        get() = shizukuEnabled.map { FeatureControlState(shizukuEnabled = it) }
+
     suspend fun setPollingProfile(profile: PollingProfile)
     suspend fun setShizukuEnabled(enabled: Boolean)
+    suspend fun setMasterEnabled(enabled: Boolean) {}
+    suspend fun setBackgroundSyncEnabled(enabled: Boolean) {}
+    suspend fun setHistoryLoggingEnabled(enabled: Boolean) {}
+    suspend fun setOdpmRailsEnabled(enabled: Boolean) {}
+    suspend fun setWidgetUpdatesEnabled(enabled: Boolean) {}
+    suspend fun setAllOptionalFeatures(enabled: Boolean) {
+        setShizukuEnabled(enabled)
+    }
     suspend fun getWidgetConfig(appWidgetId: Int, defaultSizeClass: String = "compact"): WidgetConfig
 }
 
@@ -35,13 +47,28 @@ class PreferencesRepository(private val context: Context) : TelemetryPreferences
 
     companion object {
         private val KEY_POLLING_PROFILE = stringPreferencesKey("polling_profile")
+        private val KEY_MASTER_ENABLED = booleanPreferencesKey("master_enabled")
+        private val KEY_BG_SYNC_ENABLED = booleanPreferencesKey("bg_sync_enabled")
+        private val KEY_HISTORY_ENABLED = booleanPreferencesKey("history_logging_enabled")
+        private val KEY_ODPM_ENABLED = booleanPreferencesKey("odpm_rails_enabled")
         private val KEY_SHIZUKU_ENABLED = booleanPreferencesKey("shizuku_enabled")
+        private val KEY_WIDGET_UPDATES_ENABLED = booleanPreferencesKey("widget_updates_enabled")
 
         internal fun widgetKey(appWidgetId: Int, field: String) =
             stringPreferencesKey("widget_${appWidgetId}_$field")
 
         internal fun widgetBoolKey(appWidgetId: Int, field: String) =
             booleanPreferencesKey("widget_${appWidgetId}_$field")
+
+        internal fun decodeFeatureControls(prefs: Preferences): FeatureControlState =
+            FeatureControlState(
+                masterEnabled = prefs[KEY_MASTER_ENABLED] ?: true,
+                backgroundSyncEnabled = prefs[KEY_BG_SYNC_ENABLED] ?: true,
+                historyLoggingEnabled = prefs[KEY_HISTORY_ENABLED] ?: true,
+                odpmRailsEnabled = prefs[KEY_ODPM_ENABLED] ?: true,
+                shizukuEnabled = prefs[KEY_SHIZUKU_ENABLED] ?: true,
+                widgetUpdatesEnabled = prefs[KEY_WIDGET_UPDATES_ENABLED] ?: true
+            )
 
         internal fun decodeWidgetConfigFromPreferences(
             prefs: Preferences,
@@ -79,16 +106,53 @@ class PreferencesRepository(private val context: Context) : TelemetryPreferences
         .map { prefs -> PollingProfile.fromId(prefs[KEY_POLLING_PROFILE]) }
         .distinctUntilChanged()
 
-    override val shizukuEnabled: Flow<Boolean> = context.pixelStatsDataStore.data
-        .map { prefs -> prefs[KEY_SHIZUKU_ENABLED] ?: true }
+    override val featureControls: Flow<FeatureControlState> = context.pixelStatsDataStore.data
+        .map { prefs -> decodeFeatureControls(prefs) }
+        .distinctUntilChanged()
+
+    override val shizukuEnabled: Flow<Boolean> = featureControls
+        .map { it.shizukuEnabled }
         .distinctUntilChanged()
 
     override suspend fun setPollingProfile(profile: PollingProfile) {
         context.pixelStatsDataStore.edit { it[KEY_POLLING_PROFILE] = profile.id }
     }
 
+    override suspend fun setMasterEnabled(enabled: Boolean) {
+        context.pixelStatsDataStore.edit { it[KEY_MASTER_ENABLED] = enabled }
+    }
+
+    override suspend fun setBackgroundSyncEnabled(enabled: Boolean) {
+        context.pixelStatsDataStore.edit { it[KEY_BG_SYNC_ENABLED] = enabled }
+    }
+
+    override suspend fun setHistoryLoggingEnabled(enabled: Boolean) {
+        context.pixelStatsDataStore.edit { it[KEY_HISTORY_ENABLED] = enabled }
+    }
+
+    override suspend fun setOdpmRailsEnabled(enabled: Boolean) {
+        context.pixelStatsDataStore.edit { it[KEY_ODPM_ENABLED] = enabled }
+    }
+
     override suspend fun setShizukuEnabled(enabled: Boolean) {
         context.pixelStatsDataStore.edit { it[KEY_SHIZUKU_ENABLED] = enabled }
+    }
+
+    override suspend fun setWidgetUpdatesEnabled(enabled: Boolean) {
+        context.pixelStatsDataStore.edit { it[KEY_WIDGET_UPDATES_ENABLED] = enabled }
+    }
+
+    override suspend fun setAllOptionalFeatures(enabled: Boolean) {
+        context.pixelStatsDataStore.edit { prefs ->
+            if (enabled) {
+                prefs[KEY_MASTER_ENABLED] = true
+            }
+            prefs[KEY_BG_SYNC_ENABLED] = enabled
+            prefs[KEY_HISTORY_ENABLED] = enabled
+            prefs[KEY_ODPM_ENABLED] = enabled
+            prefs[KEY_SHIZUKU_ENABLED] = enabled
+            prefs[KEY_WIDGET_UPDATES_ENABLED] = enabled
+        }
     }
 
     suspend fun saveWidgetConfig(config: WidgetConfig) {
@@ -113,12 +177,19 @@ class PreferencesRepository(private val context: Context) : TelemetryPreferences
     override suspend fun getWidgetConfig(appWidgetId: Int, defaultSizeClass: String): WidgetConfig =
         decodeWidgetConfigFromPreferences(context.pixelStatsDataStore.data.first(), appWidgetId, defaultSizeClass)
 
-    suspend fun removeWidgetConfig(appWidgetId: Int) {
+    suspend fun removeWidgetConfigs(appWidgetIds: IntArray) {
+        if (appWidgetIds.isEmpty()) return
         context.pixelStatsDataStore.edit { prefs ->
-            listOf("size", "primary", "secondary", "chart", "window", "agg", "surface").forEach {
-                prefs.remove(widgetKey(appWidgetId, it))
+            appWidgetIds.forEach { appWidgetId ->
+                listOf("size", "primary", "secondary", "chart", "window", "agg", "surface").forEach {
+                    prefs.remove(widgetKey(appWidgetId, it))
+                }
+                prefs.remove(widgetBoolKey(appWidgetId, "screen_split"))
             }
-            prefs.remove(widgetBoolKey(appWidgetId, "screen_split"))
         }
+    }
+
+    suspend fun removeWidgetConfig(appWidgetId: Int) {
+        removeWidgetConfigs(intArrayOf(appWidgetId))
     }
 }

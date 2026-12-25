@@ -4,7 +4,6 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Color
-import android.net.Uri
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -14,6 +13,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.graphics.toColorInt
+import androidx.core.net.toUri
 import androidx.glance.GlanceId
 import androidx.glance.GlanceModifier
 import androidx.glance.GlanceTheme
@@ -45,24 +46,35 @@ import androidx.glance.text.TextStyle
 import androidx.glance.unit.ColorProvider
 import com.pixelstats.app.MainActivity
 import com.pixelstats.app.PixelStatsApp
+import com.pixelstats.app.domain.AggregationEngine
 import com.pixelstats.app.domain.WidgetChartType
 import com.pixelstats.app.domain.WidgetConfig
 import com.pixelstats.app.domain.WidgetSurfaceStyle
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 abstract class BasePixelStatsWidget(private val defaultSizeClass: String) : GlanceAppWidget() {
 
     override suspend fun provideGlance(context: Context, id: GlanceId) {
         val app = context.applicationContext as PixelStatsApp
         val appWidgetId = GlanceAppWidgetManager(context).getAppWidgetId(id)
+        val initialFeatures = app.preferences.featureControls.first()
         val initialConfig = app.preferences.getWidgetConfig(appWidgetId, defaultSizeClass)
-        val initialSnapshot = app.repository.collectSampleIfStale(
-            maxAgeMs = 20_000L,
-            isBackground = true
-        )
-        val initialAgg = app.repository.getAggregatedStats(initialConfig.timeWindow, maxPoints = 20)
+        val widgetsActiveInitially = initialFeatures.isEffectivelyWidgetsActive
+        val initialSnapshot = if (widgetsActiveInitially) {
+            app.repository.collectSampleIfStale(
+                maxAgeMs = 20_000L,
+                isBackground = true
+            )
+        } else {
+            app.repository.widgetSnapshot.value
+        }
+        val initialAgg = if (widgetsActiveInitially && initialConfig.needsAggregatedStats()) {
+            app.repository.getAggregatedStats(initialConfig.timeWindow, maxPoints = 20)
+        } else {
+            AggregationEngine.compute(initialConfig.timeWindow, emptyList())
+        }
         val configFlow = app.preferences.observeWidgetConfig(appWidgetId, defaultSizeClass)
 
         val isDark = (context.resources.configuration.uiMode and
@@ -73,14 +85,50 @@ abstract class BasePixelStatsWidget(private val defaultSizeClass: String) : Glan
 
         provideContent {
             // Use runtime collectAsState (not collectAsStateWithLifecycle) since Glance has no LifecycleOwner
+            val features by app.preferences.featureControls.collectAsState(initial = initialFeatures)
             val config by configFlow.collectAsState(initial = initialConfig)
-            val snapshot by app.repository.liveSnapshot.collectAsState(initial = initialSnapshot)
+            val snapshot by app.repository.widgetSnapshot.collectAsState(initial = initialSnapshot)
             var agg by remember { mutableStateOf(initialAgg) }
+            var lastQueriedKey by remember {
+                mutableStateOf(
+                    if (widgetsActiveInitially && initialConfig.needsAggregatedStats()) {
+                        initialConfig.timeWindow to initialSnapshot.timestampMs
+                    } else {
+                        null
+                    }
+                )
+            }
 
-            LaunchedEffect(config.timeWindow, snapshot.timestampMs) {
+            // Distinct data URI per widget/tab prevents PendingIntent filterEquals collisions
+            val openAppIntent = remember(appWidgetId, config.primaryModule.targetTab) {
+                Intent(context, MainActivity::class.java).apply {
+                    flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                    data = "pixelstats://widget/$appWidgetId/tab/${config.primaryModule.targetTab}".toUri()
+                    putExtra(MainActivity.EXTRA_TARGET_TAB, config.primaryModule.targetTab)
+                }
+            }
+
+            if (!features.isEffectivelyWidgetsActive) {
+                GlanceTheme {
+                    PausedWidgetContent(
+                        style = config.surfaceStyle,
+                        title = if (!features.masterEnabled) "Pixel Stats • Off" else "Widgets Paused",
+                        subtitle = if (!features.masterEnabled) "Tap to turn monitoring back on" else "Tap to resume widget updates",
+                        openIntent = openAppIntent
+                    )
+                }
+                return@provideContent
+            }
+
+            val needsAgg = config.needsAggregatedStats()
+            LaunchedEffect(config.timeWindow, snapshot.timestampMs, needsAgg, features.masterEnabled, features.widgetUpdatesEnabled) {
+                if (!needsAgg) return@LaunchedEffect
+                val queryKey = config.timeWindow to snapshot.timestampMs
+                if (queryKey == lastQueriedKey) return@LaunchedEffect
                 agg = runCatching {
                     app.repository.getAggregatedStats(config.timeWindow, maxPoints = 20)
                 }.getOrDefault(agg)
+                lastQueriedKey = queryKey
             }
 
             val bound = remember(config, snapshot, agg) {
@@ -126,15 +174,6 @@ abstract class BasePixelStatsWidget(private val defaultSizeClass: String) : Glan
                 }
             }
 
-            // Distinct data URI per widget/tab prevents PendingIntent filterEquals collisions
-            val openAppIntent = remember(appWidgetId, config.primaryModule.targetTab) {
-                Intent(context, MainActivity::class.java).apply {
-                    flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
-                    data = Uri.parse("pixelstats://widget/$appWidgetId/tab/${config.primaryModule.targetTab}")
-                    putExtra(MainActivity.EXTRA_TARGET_TAB, config.primaryModule.targetTab)
-                }
-            }
-
             GlanceTheme {
                 when (defaultSizeClass) {
                     "medium" -> MediumWidgetContent(
@@ -166,7 +205,7 @@ abstract class BasePixelStatsWidget(private val defaultSizeClass: String) : Glan
             val resId = if (isDark) android.R.color.system_accent1_200 else android.R.color.system_accent1_600
             context.getColor(resId)
         } catch (_: Throwable) {
-            if (isDark) Color.parseColor("#9CD6B2") else Color.parseColor("#2A6A4A")
+            if (isDark) "#9CD6B2".toColorInt() else "#2A6A4A".toColorInt()
         }
     }
 }
@@ -179,7 +218,7 @@ class PixelStatsCompactWidgetReceiver : GlanceAppWidgetReceiver() {
     override val glanceAppWidget: GlanceAppWidget = PixelStatsCompactWidget()
     override fun onDeleted(context: Context, appWidgetIds: IntArray) {
         super.onDeleted(context, appWidgetIds)
-        cleanupDeletedConfigs(context, appWidgetIds)
+        cleanupDeletedConfigs(this, context, appWidgetIds)
     }
 }
 
@@ -187,7 +226,7 @@ class PixelStatsMediumWidgetReceiver : GlanceAppWidgetReceiver() {
     override val glanceAppWidget: GlanceAppWidget = PixelStatsMediumWidget()
     override fun onDeleted(context: Context, appWidgetIds: IntArray) {
         super.onDeleted(context, appWidgetIds)
-        cleanupDeletedConfigs(context, appWidgetIds)
+        cleanupDeletedConfigs(this, context, appWidgetIds)
     }
 }
 
@@ -195,16 +234,50 @@ class PixelStatsLargeWidgetReceiver : GlanceAppWidgetReceiver() {
     override val glanceAppWidget: GlanceAppWidget = PixelStatsLargeWidget()
     override fun onDeleted(context: Context, appWidgetIds: IntArray) {
         super.onDeleted(context, appWidgetIds)
-        cleanupDeletedConfigs(context, appWidgetIds)
+        cleanupDeletedConfigs(this, context, appWidgetIds)
     }
 }
 
-private fun cleanupDeletedConfigs(context: Context, appWidgetIds: IntArray) {
+private fun cleanupDeletedConfigs(receiver: GlanceAppWidgetReceiver, context: Context, appWidgetIds: IntArray) {
     val app = context.applicationContext as? PixelStatsApp ?: return
-    CoroutineScope(Dispatchers.IO).launch {
-        appWidgetIds.forEach { app.preferences.removeWidgetConfig(it) }
-        app.repository.invalidateWidgetCaches()
-        app.repository.getAllActiveWidgetIds(forceRefresh = true)
+    val pendingResult = receiver.goAsync()
+    app.appScope.launch {
+        try {
+            withTimeoutOrNull(4_000L) {
+                app.preferences.removeWidgetConfigs(appWidgetIds)
+                app.repository.invalidateWidgetCaches()
+                app.repository.getAllActiveWidgetIds(forceRefresh = true)
+            }
+        } finally {
+            pendingResult.finish()
+        }
+    }
+}
+
+@Composable
+private fun PausedWidgetContent(
+    style: WidgetSurfaceStyle,
+    title: String,
+    subtitle: String,
+    openIntent: Intent
+) {
+    val (primaryText, secondaryText) = resolveWidgetTextColors(style)
+    Column(
+        modifier = widgetSurfaceModifier(style, openIntent),
+        verticalAlignment = Alignment.Vertical.CenterVertically,
+        horizontalAlignment = Alignment.Horizontal.CenterHorizontally
+    ) {
+        Text(
+            text = title,
+            style = TextStyle(color = primaryText, fontSize = 14.sp, fontWeight = FontWeight.Bold),
+            maxLines = 1
+        )
+        Spacer(GlanceModifier.height(4.dp))
+        Text(
+            text = subtitle,
+            style = TextStyle(color = secondaryText, fontSize = 10.sp),
+            maxLines = 2
+        )
     }
 }
 

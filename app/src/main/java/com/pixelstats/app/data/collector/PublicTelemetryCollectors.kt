@@ -243,6 +243,15 @@ internal class RailPollCoordinator<M>(
         }
     }
 
+    @Synchronized
+    fun reset() {
+        cachedResult = PowerMonitorAggregator.EMPTY
+        lastAttemptElapsedMs = 0L
+        lastValidElapsedMs = 0L
+        consecutiveFailures = 0
+        prevRailEnergy.clear()
+    }
+
     private fun currentRetryIntervalMs(): Long = when (consecutiveFailures) {
         0 -> normalIntervalMs
         1 -> maxOf(normalIntervalMs, 30_000L)
@@ -338,11 +347,13 @@ class PublicTelemetryCollectors(private val context: Context) {
         maxStaleMs = PowerMonitorAggregator.STALE_RAIL_MS
     )
 
-    // Thermal headroom cache (rate-limited by Android)
+    // Thermal headroom cache (rate-limited by Android; expires after STALE_HEADROOM_MS)
     @Volatile
     private var cachedThermalHeadroom: Float? = null
     @Volatile
     private var lastThermalHeadroomMs: Long = 0L
+    @Volatile
+    private var lastValidThermalHeadroomMs: Long = 0L
 
     // Android 16+ CPU/GPU headroom cache honoring minIntervalMillis
     @Volatile
@@ -350,9 +361,13 @@ class PublicTelemetryCollectors(private val context: Context) {
     @Volatile
     private var lastCpuHeadroomMs: Long = 0L
     @Volatile
+    private var lastValidCpuHeadroomMs: Long = 0L
+    @Volatile
     private var cachedGpuHeadroom: Double? = null
     @Volatile
     private var lastGpuHeadroomMs: Long = 0L
+    @Volatile
+    private var lastValidGpuHeadroomMs: Long = 0L
 
     // Storage cache (StatFs changes slowly)
     @Volatile
@@ -367,6 +382,29 @@ class PublicTelemetryCollectors(private val context: Context) {
     private var cachedUidCpuMs: Long? = null
     @Volatile
     private var cachedUidWakelockMs: Long? = null
+
+    fun resetStatefulCaches() {
+        railCoordinator.reset()
+        synchronized(this) {
+            prevRxBytes = -1L
+            prevTxBytes = -1L
+            prevNetTimeMs = 0L
+            lastRxPerSec = 0L
+            lastTxPerSec = 0L
+            cachedLocalIp = null
+            cachedLocalIpTimeMs = 0L
+            cachedActiveNetwork = null
+        }
+        cachedThermalHeadroom = null
+        lastThermalHeadroomMs = 0L
+        lastValidThermalHeadroomMs = 0L
+        cachedCpuHeadroom = null
+        lastCpuHeadroomMs = 0L
+        lastValidCpuHeadroomMs = 0L
+        cachedGpuHeadroom = null
+        lastGpuHeadroomMs = 0L
+        lastValidGpuHeadroomMs = 0L
+    }
 
     fun readBattery(): BatterySnapshot {
         val intent = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
@@ -514,6 +552,9 @@ class PublicTelemetryCollectors(private val context: Context) {
             }
             if (fresh != null) {
                 cachedThermalHeadroom = fresh
+                lastValidThermalHeadroomMs = nowMs
+            } else if (lastValidThermalHeadroomMs > 0L && (nowMs - lastValidThermalHeadroomMs) > STALE_HEADROOM_MS) {
+                cachedThermalHeadroom = null
             }
         }
         return status to cachedThermalHeadroom
@@ -521,7 +562,7 @@ class PublicTelemetryCollectors(private val context: Context) {
 
     /**
      * Uses Android 16+ (API 36+) public SystemHealthManager CPU & GPU headroom APIs,
-     * honoring each API's minIntervalMillis and retaining cached valid readings on NaN.
+     * honoring each API's minIntervalMillis and expiring stale readings after 60s.
      */
     fun readHeadroomUtilization(): Pair<Double?, Double?> {
         if (Build.VERSION.SDK_INT < 36) return null to null
@@ -538,7 +579,12 @@ class PublicTelemetryCollectors(private val context: Context) {
             } catch (_: Throwable) {
                 null
             }
-            if (freshCpu != null) cachedCpuHeadroom = freshCpu
+            if (freshCpu != null) {
+                cachedCpuHeadroom = freshCpu
+                lastValidCpuHeadroomMs = nowMs
+            } else if (lastValidCpuHeadroomMs > 0L && (nowMs - lastValidCpuHeadroomMs) > STALE_HEADROOM_MS) {
+                cachedCpuHeadroom = null
+            }
         }
 
         val gpuMinInterval = runCatching { maxOf(5_000L, shm.gpuHeadroomMinIntervalMillis) }
@@ -551,7 +597,12 @@ class PublicTelemetryCollectors(private val context: Context) {
             } catch (_: Throwable) {
                 null
             }
-            if (freshGpu != null) cachedGpuHeadroom = freshGpu
+            if (freshGpu != null) {
+                cachedGpuHeadroom = freshGpu
+                lastValidGpuHeadroomMs = nowMs
+            } else if (lastValidGpuHeadroomMs > 0L && (nowMs - lastValidGpuHeadroomMs) > STALE_HEADROOM_MS) {
+                cachedGpuHeadroom = null
+            }
         }
 
         return cachedCpuHeadroom to cachedGpuHeadroom
@@ -562,7 +613,9 @@ class PublicTelemetryCollectors(private val context: Context) {
         activityManager.getMemoryInfo(info)
 
         val procMem = try {
-            DumpsysParsers.parseProcMemInfo(File("/proc/meminfo").readText())
+            File("/proc/meminfo").bufferedReader().useLines { lines ->
+                DumpsysParsers.parseProcMemInfo(lines)
+            }
         } catch (_: Throwable) {
             null
         }
@@ -612,22 +665,28 @@ class PublicTelemetryCollectors(private val context: Context) {
     @Synchronized
     fun readNetwork(): NetworkSnapshot {
         val nowMs = SystemClock.elapsedRealtime()
-        val totalRx = TrafficStats.getTotalRxBytes().coerceAtLeast(0L)
-        val totalTx = TrafficStats.getTotalTxBytes().coerceAtLeast(0L)
+        val rawRx = TrafficStats.getTotalRxBytes()
+        val rawTx = TrafficStats.getTotalTxBytes()
+        val totalRx = rawRx.coerceAtLeast(0L)
+        val totalTx = rawTx.coerceAtLeast(0L)
 
-        if (prevRxBytes < 0L) {
-            prevRxBytes = totalRx
-            prevTxBytes = totalTx
+        if (rawRx < 0L || rawTx < 0L) {
+            lastRxPerSec = 0L
+            lastTxPerSec = 0L
+        } else if (prevRxBytes < 0L || (nowMs - prevNetTimeMs) > MAX_NET_DELTA_WINDOW_MS) {
+            // Re-baseline on first read or after long background sleep so averages never masquerade as live speed
+            prevRxBytes = rawRx
+            prevTxBytes = rawTx
             prevNetTimeMs = nowMs
             lastRxPerSec = 0L
             lastTxPerSec = 0L
         } else if (nowMs > prevNetTimeMs) {
             val dtSec = (nowMs - prevNetTimeMs) / 1000.0
             if (dtSec >= 0.25) {
-                lastRxPerSec = (((totalRx - prevRxBytes).coerceAtLeast(0L)) / dtSec).toLong()
-                lastTxPerSec = (((totalTx - prevTxBytes).coerceAtLeast(0L)) / dtSec).toLong()
-                prevRxBytes = totalRx
-                prevTxBytes = totalTx
+                lastRxPerSec = (((rawRx - prevRxBytes).coerceAtLeast(0L)) / dtSec).toLong()
+                lastTxPerSec = (((rawTx - prevTxBytes).coerceAtLeast(0L)) / dtSec).toLong()
+                prevRxBytes = rawRx
+                prevTxBytes = rawTx
                 prevNetTimeMs = nowMs
             }
         }
@@ -649,16 +708,35 @@ class PublicTelemetryCollectors(private val context: Context) {
         if (activeNet != cachedActiveNetwork || (nowMs - cachedLocalIpTimeMs) >= LOCAL_IP_CACHE_MS) {
             cachedActiveNetwork = activeNet
             cachedLocalIpTimeMs = nowMs
-            cachedLocalIp = try {
-                NetworkInterface.getNetworkInterfaces()?.toList()
-                    ?.asSequence()
-                    ?.filter { it.isUp && !it.isLoopback }
-                    ?.flatMap { it.inetAddresses.toList().asSequence() }
-                    ?.filterIsInstance<Inet4Address>()
-                    ?.mapNotNull { it.hostAddress }
-                    ?.firstOrNull()
-            } catch (_: Throwable) {
+            cachedLocalIp = if (activeNet == null) {
                 null
+            } else {
+                val fromLinkProps = try {
+                    connectivityManager.getLinkProperties(activeNet)
+                        ?.linkAddresses
+                        ?.asSequence()
+                        ?.map { it.address }
+                        ?.filterIsInstance<Inet4Address>()
+                        ?.firstOrNull { !it.isLoopbackAddress }
+                        ?.hostAddress
+                } catch (_: Throwable) {
+                    null
+                }
+                fromLinkProps ?: if (caps != null) {
+                    try {
+                        NetworkInterface.getNetworkInterfaces()?.toList()
+                            ?.asSequence()
+                            ?.filter { it.isUp && !it.isLoopback }
+                            ?.flatMap { it.inetAddresses.toList().asSequence() }
+                            ?.filterIsInstance<Inet4Address>()
+                            ?.mapNotNull { it.hostAddress }
+                            ?.firstOrNull()
+                    } catch (_: Throwable) {
+                        null
+                    }
+                } else {
+                    null
+                }
             }
         }
 
@@ -717,6 +795,8 @@ class PublicTelemetryCollectors(private val context: Context) {
         private const val EMPTY_MONITORS_CACHE_MS = 60_000L
         private const val POWER_CALLBACK_TIMEOUT_MS = 1_500L
         private const val THERMAL_HEADROOM_CACHE_MS = 10_000L
+        private const val STALE_HEADROOM_MS = 60_000L
+        private const val MAX_NET_DELTA_WINDOW_MS = 30_000L
         private const val STORAGE_CACHE_MS = 60_000L
         private const val LOCAL_IP_CACHE_MS = 30_000L
         private const val UID_HEALTH_CACHE_MS = 30_000L

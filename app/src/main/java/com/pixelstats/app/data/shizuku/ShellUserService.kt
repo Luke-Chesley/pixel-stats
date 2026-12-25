@@ -316,12 +316,14 @@ class ShellUserService() : IShellService.Stub() {
 
         val cappedBytes = maxBytes.coerceIn(4 * 1024, 512 * 1024)
         var process: java.lang.Process? = null
+        var stderrFuture: java.util.concurrent.Future<String>? = null
+        var stdoutFuture: java.util.concurrent.Future<String>? = null
         return try {
             process = ProcessBuilder(cmd.argv)
                 .redirectErrorStream(false)
                 .start()
             val activeProcess = process
-            val stderrFuture = readerExecutor.submit<String> {
+            stderrFuture = readerExecutor.submit<String> {
                 activeProcess.errorStream.use { err ->
                     val buf = ByteArray(256)
                     val captured = StringBuilder()
@@ -338,7 +340,7 @@ class ShellUserService() : IShellService.Stub() {
                     captured.toString().trim()
                 }
             }
-            val stdoutFuture = readerExecutor.submit<String> {
+            stdoutFuture = readerExecutor.submit<String> {
                 activeProcess.inputStream.use { input ->
                     DiagnosticOutputFilter.readFiltered(cmd, input, cappedBytes)
                 }
@@ -358,6 +360,11 @@ class ShellUserService() : IShellService.Stub() {
         } catch (t: Throwable) {
             "ERROR: ${t.message}"
         } finally {
+            stdoutFuture?.cancel(true)
+            stderrFuture?.cancel(true)
+            runCatching { process?.inputStream?.close() }
+            runCatching { process?.errorStream?.close() }
+            runCatching { process?.outputStream?.close() }
             process?.destroyForcibly()
             runCatching { process?.waitFor(200, TimeUnit.MILLISECONDS) }
         }

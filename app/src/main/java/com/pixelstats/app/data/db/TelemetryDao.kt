@@ -16,10 +16,33 @@ data class WindowHistorySnapshot(
 interface TelemetryDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun insertSample(sample: TelemetrySampleEntity)
+    suspend fun insertSample(sample: TelemetrySampleEntity): Long
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun insertSelfMetric(metric: SelfMetricEntity)
+    suspend fun insertSelfMetric(metric: SelfMetricEntity): Long
+
+    @Query(
+        """
+        UPDATE telemetry_samples
+        SET cpuLoadPct = :cpuLoadPct,
+            cpuValid = :cpuValid,
+            skinTempC = :skinTempC,
+            socTempC = :socTempC,
+            thermalStatus = :thermalStatus
+        WHERE id = :sampleId
+        """
+    )
+    suspend fun updateSamplePrivilegedFields(
+        sampleId: Long,
+        cpuLoadPct: Double,
+        cpuValid: Boolean,
+        skinTempC: Double,
+        socTempC: Double,
+        thermalStatus: Int
+    )
+
+    @Query("UPDATE self_metric_samples SET selfBatteryMah = :selfBatteryMah WHERE id = :selfMetricId")
+    suspend fun updateSelfMetricBattery(selfMetricId: Long, selfBatteryMah: Double?)
 
     @Transaction
     suspend fun recordSampleBundle(

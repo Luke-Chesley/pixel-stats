@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.Button
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Switch
@@ -23,6 +24,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.pixelstats.app.domain.AggregatedStats
+import com.pixelstats.app.domain.FeatureControlState
 import com.pixelstats.app.domain.LiveTelemetrySnapshot
 import com.pixelstats.app.domain.PollingProfile
 import com.pixelstats.app.domain.ShizukuStatus
@@ -39,21 +41,122 @@ fun SelfAndSettingsScreen(
     snapshot: LiveTelemetrySnapshot,
     aggregated: AggregatedStats,
     pollingProfile: PollingProfile,
-    shizukuEnabled: Boolean,
+    featureControls: FeatureControlState,
     placedWidgets: List<WidgetConfig>,
     onSelectPollingProfile: (PollingProfile) -> Unit,
+    onToggleMaster: (Boolean) -> Unit,
+    onToggleBackgroundSync: (Boolean) -> Unit,
+    onToggleHistoryLogging: (Boolean) -> Unit,
+    onToggleOdpmRails: (Boolean) -> Unit,
     onToggleShizuku: (Boolean) -> Unit,
+    onToggleWidgetUpdates: (Boolean) -> Unit,
+    onSetAllOptionalFeatures: (Boolean) -> Unit,
     onRequestShizuku: () -> Unit,
     onTestShizuku: () -> Unit,
     onEditWidget: (Int) -> Unit
 ) {
     val self = snapshot.selfMonitor
+    val shizukuEnabled = featureControls.shizukuEnabled
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
+        // Master Power & Individual Feature Controls
+        item {
+            PixelCard(
+                modifier = Modifier.fillMaxWidth(),
+                containerColor = if (featureControls.masterEnabled) {
+                    MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
+                } else {
+                    MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.55f)
+                }
+            ) {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        SectionHeader(
+                            title = "Pixel Stats Active",
+                            subtitle = if (featureControls.masterEnabled) {
+                                "Master power on — toggle individual subsystems below or shut everything off instantly"
+                            } else {
+                                "Completely off — zero polling, no WorkManager jobs, Shizuku unbound, DB & widgets paused"
+                            },
+                            modifier = Modifier.weight(1f)
+                        )
+                        Switch(
+                            checked = featureControls.masterEnabled,
+                            onCheckedChange = onToggleMaster
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Button(
+                            onClick = { onToggleMaster(!featureControls.masterEnabled) },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text(if (featureControls.masterEnabled) "Turn Completely Off" else "Turn On")
+                        }
+                        OutlinedButton(
+                            onClick = { onSetAllOptionalFeatures(true) },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("Enable All")
+                        }
+                    }
+
+                    OutlinedButton(
+                        onClick = { onSetAllOptionalFeatures(false) },
+                        modifier = Modifier.fillMaxWidth(),
+                        enabled = featureControls.masterEnabled
+                    ) {
+                        Text("Minimal Mode (Live Battery Only)")
+                    }
+
+                    HorizontalDivider()
+
+                    SettingsFeatureRow(
+                        title = "Background Sampling",
+                        subtitle = "WorkManager periodic updates while app is closed",
+                        checked = featureControls.backgroundSyncEnabled,
+                        enabled = featureControls.masterEnabled,
+                        onCheckedChange = onToggleBackgroundSync
+                    )
+                    SettingsFeatureRow(
+                        title = "7-Day History Database",
+                        subtitle = "Store numeric samples in Room SQLite for charts & slopes",
+                        checked = featureControls.historyLoggingEnabled,
+                        enabled = featureControls.masterEnabled,
+                        onCheckedChange = onToggleHistoryLogging
+                    )
+                    SettingsFeatureRow(
+                        title = "ODPM Hardware Power Rails",
+                        subtitle = "Read SystemHealthManager subsystem power meters",
+                        checked = featureControls.odpmRailsEnabled,
+                        enabled = featureControls.masterEnabled,
+                        onCheckedChange = onToggleOdpmRails
+                    )
+                    SettingsFeatureRow(
+                        title = "Home-Screen Widget Updates",
+                        subtitle = "Refresh placed 2×2, 4×2, and 4×4 widgets",
+                        checked = featureControls.widgetUpdatesEnabled,
+                        enabled = featureControls.masterEnabled,
+                        onCheckedChange = onToggleWidgetUpdates
+                    )
+                }
+            }
+        }
+
         // Dedicated Self-Monitor Card (tracks Pixel Stats' own battery & CPU overhead)
         item {
             PixelCard(
@@ -180,6 +283,7 @@ fun SelfAndSettingsScreen(
                         ) {
                             RadioButton(
                                 selected = pollingProfile == profile,
+                                enabled = featureControls.masterEnabled,
                                 onClick = { onSelectPollingProfile(profile) }
                             )
                             Spacer(Modifier.width(6.dp))
@@ -217,6 +321,7 @@ fun SelfAndSettingsScreen(
                         )
                         Switch(
                             checked = shizukuEnabled,
+                            enabled = featureControls.masterEnabled,
                             onCheckedChange = onToggleShizuku
                         )
                     }
@@ -228,14 +333,14 @@ fun SelfAndSettingsScreen(
                     )
                     Spacer(Modifier.height(10.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        if (shizukuEnabled && snapshot.shizukuStatus == ShizukuStatus.PERMISSION_REQUIRED) {
+                        if (featureControls.isEffectivelyShizukuActive && snapshot.shizukuStatus == ShizukuStatus.PERMISSION_REQUIRED) {
                             Button(onClick = onRequestShizuku) {
                                 Text("Authorize Shizuku")
                             }
                         }
                         OutlinedButton(
                             onClick = onTestShizuku,
-                            enabled = shizukuEnabled
+                            enabled = featureControls.isEffectivelyShizukuActive
                         ) {
                             Text("Test Connection")
                         }
@@ -294,5 +399,40 @@ fun SelfAndSettingsScreen(
         }
 
         item { Spacer(Modifier.height(16.dp)) }
+    }
+}
+
+@Composable
+private fun SettingsFeatureRow(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    enabled: Boolean,
+    onCheckedChange: (Boolean) -> Unit
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.Medium,
+                color = if (enabled) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+        Spacer(Modifier.width(12.dp))
+        Switch(
+            checked = checked,
+            enabled = enabled,
+            onCheckedChange = onCheckedChange
+        )
     }
 }

@@ -152,7 +152,10 @@ fun PowerScreen(snapshot: LiveTelemetrySnapshot) {
                     if (railsToShow.isNotEmpty()) {
                         Spacer(Modifier.height(14.dp))
                         val maxRailPower = remember(railsToShow) {
-                            railsToShow.maxOf { it.powerMw }.coerceAtLeast(1.0)
+                            railsToShow.filter { it.subsystemGroup != "Total Bus" }
+                                .maxOfOrNull { it.powerMw }
+                                ?.coerceAtLeast(1.0)
+                                ?: railsToShow.maxOf { it.powerMw }.coerceAtLeast(1.0)
                         }
                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             railsToShow.forEach { rail ->

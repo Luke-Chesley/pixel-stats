@@ -213,7 +213,7 @@ fun SystemScreen(
                     } else {
                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             snapshot.thermalSensors.take(12).forEach { sensor ->
-                                val maxRef = sensor.throttleStartC?.coerceAtLeast(45.0) ?: 85.0
+                                val maxRef = sensor.throttleStartC?.takeIf { it > 20.0 } ?: 85.0
                                 Column(modifier = Modifier.fillMaxWidth()) {
                                     Row(
                                         modifier = Modifier.fillMaxWidth(),
@@ -267,7 +267,11 @@ fun SystemScreen(
                     if (activeCaps.isNotEmpty()) {
                         Spacer(Modifier.height(12.dp))
                         Text(
-                            text = "Active Cooling / Frequency Caps",
+                            text = if (snapshot.thermalStatus > 0) {
+                                "Active Cooling / Frequency Caps"
+                            } else {
+                                "Thermal Cooling States"
+                            },
                             style = MaterialTheme.typography.labelLarge,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )

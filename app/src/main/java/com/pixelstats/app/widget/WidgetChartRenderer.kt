@@ -8,6 +8,8 @@ import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RectF
 import android.graphics.Shader
+import androidx.core.graphics.createBitmap
+import androidx.core.graphics.withClip
 import com.pixelstats.app.domain.AggregationEngine
 import com.pixelstats.app.domain.SubsystemPowerSlice
 import com.pixelstats.app.ui.components.subsystemColorArgb
@@ -51,19 +53,26 @@ object WidgetChartRenderer {
         lineColor: Int,
         trackColor: Int
     ): Bitmap {
-        val bmp = Bitmap.createBitmap(widthPx.coerceAtLeast(64), heightPx.coerceAtLeast(32), Bitmap.Config.ARGB_8888)
+        val bmp = createBitmap(widthPx.coerceAtLeast(64), heightPx.coerceAtLeast(32))
         val canvas = Canvas(bmp)
         val w = bmp.width.toFloat()
         val h = bmp.height.toFloat()
 
-        val finiteValues = values.filter { it.isFinite() }
-        if (finiteValues.size < 2) {
+        var finiteCount = 0
+        var minVal = Float.POSITIVE_INFINITY
+        var maxVal = Float.NEGATIVE_INFINITY
+        for (v in values) {
+            if (v.isFinite()) {
+                finiteCount++
+                if (v < minVal) minVal = v
+                if (v > maxVal) maxVal = v
+            }
+        }
+        if (finiteCount < 2) {
             drawNoHistory(canvas, w, h, trackColor)
             return bmp
         }
 
-        val minVal = finiteValues.minOrNull() ?: 0f
-        val maxVal = finiteValues.maxOrNull() ?: 1f
         val span = (maxVal - minVal).takeIf { it > 0.001f } ?: 1f
         val padX = 10f
         val padY = h * 0.14f
@@ -158,33 +167,42 @@ object WidgetChartRenderer {
         barColor: Int,
         trackColor: Int
     ): Bitmap {
-        val bmp = Bitmap.createBitmap(widthPx.coerceAtLeast(64), heightPx.coerceAtLeast(32), Bitmap.Config.ARGB_8888)
+        val bmp = createBitmap(widthPx.coerceAtLeast(64), heightPx.coerceAtLeast(32))
         val canvas = Canvas(bmp)
         val w = bmp.width.toFloat()
         val h = bmp.height.toFloat()
 
         val series = prepareBarSeries(values, maxBars = 14)
-        val finiteSeries = series.filter { it.isFinite() }
-        if (finiteSeries.isEmpty()) {
+        var maxVal = 0f
+        var hasFinite = false
+        for (v in series) {
+            if (v.isFinite()) {
+                hasFinite = true
+                if (v > maxVal) maxVal = v
+            }
+        }
+        if (!hasFinite) {
             drawNoHistory(canvas, w, h, trackColor)
             return bmp
         }
-        val maxVal = (finiteSeries.maxOrNull() ?: 1f).coerceAtLeast(0.001f)
+        val safeMax = maxVal.coerceAtLeast(0.001f)
         val gap = 8f
         val barW = ((w - gap * (series.size - 1)) / series.size).coerceAtLeast(6f)
         val radius = barW / 2f
 
         val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = trackColor }
         val fgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = barColor }
+        val rect = RectF()
 
         series.forEachIndexed { idx, v ->
             val left = idx * (barW + gap)
             val right = left + barW
-            canvas.drawRoundRect(RectF(left, 0f, right, h), radius, radius, bgPaint)
+            rect.set(left, 0f, right, h)
+            canvas.drawRoundRect(rect, radius, radius, bgPaint)
             if (v.isFinite()) {
-                val ratio = (v / maxVal).coerceIn(0.08f, 1f)
-                val top = h * (1f - ratio)
-                canvas.drawRoundRect(RectF(left, top, right, h), radius, radius, fgPaint)
+                val ratio = (v / safeMax).coerceIn(0.08f, 1f)
+                rect.set(left, h * (1f - ratio), right, h)
+                canvas.drawRoundRect(rect, radius, radius, fgPaint)
             }
         }
         return bmp
@@ -197,7 +215,7 @@ object WidgetChartRenderer {
         trackColor: Int
     ): Bitmap {
         val sz = sizePx.coerceAtLeast(64)
-        val bmp = Bitmap.createBitmap(sz, sz, Bitmap.Config.ARGB_8888)
+        val bmp = createBitmap(sz, sz)
         val canvas = Canvas(bmp)
         val stroke = (sz * 0.12f).coerceAtLeast(10f)
         val inset = stroke / 2f + 4f
@@ -227,7 +245,7 @@ object WidgetChartRenderer {
         heightPx: Int,
         trackColor: Int
     ): Bitmap {
-        val bmp = Bitmap.createBitmap(widthPx.coerceAtLeast(80), heightPx.coerceAtLeast(20), Bitmap.Config.ARGB_8888)
+        val bmp = createBitmap(widthPx.coerceAtLeast(80), heightPx.coerceAtLeast(20))
         val canvas = Canvas(bmp)
         val w = bmp.width.toFloat()
         val h = bmp.height.toFloat()
@@ -242,23 +260,20 @@ object WidgetChartRenderer {
         val clipPath = Path().apply {
             addRoundRect(RectF(0f, 0f, w, h), radius, radius, Path.Direction.CW)
         }
-        canvas.save()
-        canvas.clipPath(clipPath)
+        canvas.withClip(clipPath) {
+            val totalShare = visible.sumOf { it.sharePct }.coerceAtLeast(1.0)
+            var cursorX = 0f
+            val gap = 4f
+            val segPaint = Paint(Paint.ANTI_ALIAS_FLAG)
 
-        val totalShare = visible.sumOf { it.sharePct }.coerceAtLeast(1.0)
-        var cursorX = 0f
-        val gap = 4f
-
-        visible.forEachIndexed { idx, slice ->
-            val segW = (slice.sharePct / totalShare).toFloat() * w
-            val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = subsystemColorArgb(slice.groupName, idx)
+            visible.forEachIndexed { idx, slice ->
+                val segW = (slice.sharePct / totalShare).toFloat() * w
+                segPaint.color = subsystemColorArgb(slice.groupName, idx)
+                val right = (cursorX + segW - gap).coerceAtLeast(cursorX + 4f)
+                drawRect(cursorX, 0f, right.coerceAtMost(w), h, segPaint)
+                cursorX += segW
             }
-            val right = (cursorX + segW - gap).coerceAtLeast(cursorX + 4f)
-            canvas.drawRect(cursorX, 0f, right.coerceAtMost(w), h, paint)
-            cursorX += segW
         }
-        canvas.restore()
         return bmp
     }
 }
